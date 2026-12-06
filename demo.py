@@ -28,7 +28,7 @@ async def async_demo_check():
 
 def main():
     print("=" * 60)
-    print("🔫 REVOLVER SYSTEM — SYNC & ASYNC AI ENGINE (v1.2)")
+    print("🔫 REVOLVER SYSTEM — SYNC & ASYNC AI ENGINE (v1.4.1)")
     print("=" * 60)
 
     # 1. Initialize Sync Revolver Engine (Phase 1 defaults to adaptive staggered hedging)
