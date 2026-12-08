@@ -50,6 +50,9 @@ Repository = "https://github.com/drrift20/REVOLVER-SYSTEM"
 [tool.setuptools]
 py-modules = ["revolver", "revolver_cli", "revolver_system"]
 
+[tool.setuptools.dynamic]
+version = {attr = "revolver.__version__"}
+
 [tool.pytest.ini_options]
 testpaths = ["."]
 python_files = ["test_revolver.py"]

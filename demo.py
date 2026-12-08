@@ -9,7 +9,7 @@ import sys
 # Add parent directory to path so imports work cleanly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from revolver import AsyncRevolver, Revolver
+from revolver import AsyncRevolver, Revolver, __version__
 
 
 async def async_demo_check():
@@ -28,7 +28,7 @@ async def async_demo_check():
 
 def main():
     print("=" * 60)
-    print("🔫 REVOLVER SYSTEM — SYNC & ASYNC AI ENGINE (v1.4.1)")
+    print(f"🔫 REVOLVER SYSTEM — SYNC & ASYNC AI ENGINE (v{__version__})")
     print("=" * 60)
 
     # 1. Initialize Sync Revolver Engine (Phase 1 defaults to adaptive staggered hedging)
