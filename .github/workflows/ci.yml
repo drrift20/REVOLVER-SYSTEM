@@ -66,6 +66,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
           pip install ruff
+          pip install pytest
 
       - name: Lint with ruff
         run: |
@@ -77,6 +78,6 @@ jobs:
           revolver --help
           python -c "import revolver; import revolver_system; print('Core imports OK')"
 
-      - name: Run offline unit tests (unittest with graceful optional skips)
+      - name: Run offline test suite (pytest)
         run: |
-          python -m unittest test_revolver.py -v
+          pytest -q
