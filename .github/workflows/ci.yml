@@ -28,9 +28,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[test]"
+          pip install ruff
 
-      - name: Verify CLI entry point
+      - name: Lint with ruff
         run: |
+          ruff check .
+
+      - name: Verify CLI imports at runtime
+        run: |
+          python -c "import revolver_cli"
           revolver --help
 
       - name: Run offline test suite (pytest)
@@ -59,9 +65,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e .
+          pip install ruff
+
+      - name: Lint with ruff
+        run: |
+          ruff check .
 
       - name: Verify core imports and CLI
         run: |
+          python -c "import revolver_cli"
           revolver --help
           python -c "import revolver; import revolver_system; print('Core imports OK')"
 
