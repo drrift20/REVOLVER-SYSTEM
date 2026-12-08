@@ -56,3 +56,6 @@ version = {attr = "revolver.__version__"}
 [tool.pytest.ini_options]
 testpaths = ["."]
 python_files = ["test_revolver.py"]
+
+[tool.ruff.lint]
+select = ["E9", "F821"]
