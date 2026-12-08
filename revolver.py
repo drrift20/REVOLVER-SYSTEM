@@ -768,7 +768,7 @@ def discover_provider_models(
                 discovered = _filter_discovered_models(resp.json(), max_models=max_models)
             else:
                 log.info("Model discovery for %s returned HTTP %s", provider_name, resp.status_code)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             log.warning("Model discovery failed on %s: %s", models_url, exc)
 
     if not discovered:
@@ -1802,8 +1802,6 @@ class _BaseRevolver:
         for _ in range(max(1, self.judge_max_attempts)):
             obj, error = self._validate_schema(current, response_format)
             if obj is not None:
-                with self._health_lock:
-                    self._metrics["schema_repairs"] += 1
                 return self._extract_json_text(current)  # already valid JSON, strip fences
 
             for judge in ranked_chambers[: self.judge_max_attempts]:
@@ -1913,6 +1911,10 @@ class _BaseRevolver:
             m = self._metrics.copy()
             chambers = list(self._chambers)
             states = {c["name"]: self._get_state_locked(c["name"]) for c in chambers}
+            # Decay health under the lock so concurrent _apply_outcome updates
+            # cannot race with this mutation.
+            for state in states.values():
+                self._decay_locked(state, now)
 
         def esc(label: str) -> str:
             return str(label).replace("\\", "\\\\").replace('"', '\\"') if label is not None else ""
@@ -1938,7 +1940,6 @@ class _BaseRevolver:
             model = esc(chamber["model"])
             tier = esc(chamber.get("tier") or "any")
             state = states[chamber["name"]]
-            self._decay_locked(state, now)
             lines.append('# HELP revolver_chamber_health Chamber health score (0-100)')
             lines.append('# TYPE revolver_chamber_health gauge')
             lines.append(f'revolver_chamber_health{{chamber="{name}",model="{model}",tier="{tier}"}} {state["health"]}')
@@ -2101,6 +2102,7 @@ class Revolver(_BaseRevolver):
         target_models: List[str] = list(models) if models else []
         if not target_models and discover_models and m_url:
             headers_auth = {"Authorization": f"Bearer {api_key}"}
+            headers_auth.update(headers)
             try:
                 resp = self._session.get(m_url, headers=headers_auth, timeout=8)
                 if resp.status_code == 200:
@@ -2756,6 +2758,7 @@ class AsyncRevolver(_BaseRevolver):
         if not target_models and discover_models and m_url:
             client = self._get_client()
             headers_auth = {"Authorization": f"Bearer {api_key}"}
+            headers_auth.update(headers)
             try:
                 resp = await client.get(m_url, headers=headers_auth, timeout=8.0)
                 if resp.status_code == 200:
@@ -3020,8 +3023,6 @@ class AsyncRevolver(_BaseRevolver):
         for _ in range(max(1, self.judge_max_attempts)):
             obj, error = self._validate_schema(current, response_format)
             if obj is not None:
-                with self._health_lock:
-                    self._metrics["schema_repairs"] += 1
                 return self._extract_json_text(current)  # already valid JSON, strip fences
 
             for judge in ranked_chambers[: self.judge_max_attempts]:
