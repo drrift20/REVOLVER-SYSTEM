@@ -35,6 +35,8 @@ except ImportError:
     _BaseReply = object  # type: ignore[misc, assignment]
     _BaseAsyncReply = object  # type: ignore[misc, assignment]
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from revolver import (
@@ -46,6 +48,18 @@ from revolver import (
     TIER_HEAVY,
     TIER_SPRINT,
 )
+
+import revolver as R
+
+
+@pytest.fixture(autouse=True)
+def _isolate_revolver_paths(tmp_path, monkeypatch):
+    """Redirect revolver's cache/state paths to a temp dir so no test touches ~/.revolver."""
+    monkeypatch.setattr(R, "MODELS_CACHE_PATH", tmp_path / "models_cache.json")
+    monkeypatch.setattr(R, "CHAMBERS_STATE_PATH", tmp_path / "chambers_state.json")
+    # Also ensure the REVOLVER_HOME dir doesn't get created in the real home
+    monkeypatch.setattr(R, "REVOLVER_HOME", tmp_path / ".revolver")
+    yield
 
 
 def _mock_response(status_code=200, content="ok", usage=None, text="", raw_json=None):
@@ -740,26 +754,8 @@ class TestPhase5SchemaAsync(unittest.IsolatedAsyncioTestCase):
 class TestPhase6UniversalDiscovery(unittest.TestCase):
     """Universal provider auto-detection, dynamic discovery, pruning & replacement."""
 
-    def setUp(self):
-        import tempfile
-        from pathlib import Path
-        import revolver as R
-
-        self.R = R
-        self.tmp = Path(tempfile.mkdtemp())
-        # Redirect on-disk cache/state to a temp dir so tests never touch ~/.revolver.
-        self._orig_cache = R.MODELS_CACHE_PATH
-        self._orig_state = R.CHAMBERS_STATE_PATH
-        R.MODELS_CACHE_PATH = self.tmp / "models_cache.json"
-        R.CHAMBERS_STATE_PATH = self.tmp / "chambers_state.json"
-        self.state_file = str(self.tmp / "chambers_state.json")
-
-    def tearDown(self):
-        self.R.MODELS_CACHE_PATH = self._orig_cache
-        self.R.CHAMBERS_STATE_PATH = self._orig_state
-
     def test_detect_provider_key_prefixes(self):
-        d = self.R.detect_provider
+        d = R.detect_provider
         self.assertEqual(d(api_key="gsk_abc")["provider"], "groq")
         self.assertEqual(d(api_key="AIzaSyX")["provider"], "gemini")
         self.assertEqual(d(api_key="sk-or-v1-x")["provider"], "openrouter")
@@ -767,7 +763,7 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
         self.assertEqual(d(api_key="sk-abc")["provider"], "openai")
 
     def test_detect_provider_base_url_and_custom(self):
-        d = self.R.detect_provider
+        d = R.detect_provider
         self.assertEqual(d(base_url="https://api.deepseek.com/v1")["provider"], "deepseek")
         self.assertEqual(d(base_url="http://localhost:8000/v1")["provider"], "custom")
         # custom base_url yields a clean openai-compatible adapter
@@ -777,14 +773,14 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
         self.assertTrue(res["models_url"].endswith("/v1/models"))
 
     def test_detect_provider_hint_overrides(self):
-        res = self.R.detect_provider(provider_hint="groq", api_key="sk-whatever")
+        res = R.detect_provider(provider_hint="groq", api_key="sk-whatever")
         self.assertEqual(res["provider"], "groq")
         self.assertEqual(res["protocol"], "openai")
 
     def test_classify_model_tier(self):
-        c = self.R.classify_model_tier
-        self.assertEqual(c("gemini-2.5-flash"), self.R.TIER_SPRINT)
-        self.assertEqual(c("llama-3.3-70b-versatile"), self.R.TIER_HEAVY)
+        c = R.classify_model_tier
+        self.assertEqual(c("gemini-2.5-flash"), R.TIER_SPRINT)
+        self.assertEqual(c("llama-3.3-70b-versatile"), R.TIER_HEAVY)
         self.assertIsNone(c("some-random-model"))
 
     def test_discover_models_cache_and_filter(self):
@@ -804,9 +800,9 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
         orig = requests.get
         requests.get = lambda url, headers=None, timeout=None: (calls.__setitem__("n", calls["n"] + 1), FakeResp())[1]
         try:
-            m1 = self.R.discover_provider_models("gemini", "AIzaKey", use_cache=True)
-            m2 = self.R.discover_provider_models("gemini", "AIzaKey", use_cache=True)
-            m3 = self.R.discover_provider_models("gemini", "AIzaKey", use_cache=True, force_refresh=True)
+            m1 = R.discover_provider_models("gemini", "AIzaKey", use_cache=True)
+            m2 = R.discover_provider_models("gemini", "AIzaKey", use_cache=True)
+            m3 = R.discover_provider_models("gemini", "AIzaKey", use_cache=True, force_refresh=True)
         finally:
             requests.get = orig
 
@@ -817,6 +813,7 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
 
     def test_refresh_provider_registers_tiers_and_metadata(self):
         import requests
+        from pathlib import Path
 
         class FakeResp:
             status_code = 200
@@ -826,13 +823,13 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
 
         orig = requests.get
         requests.get = lambda url, headers=None, timeout=None: FakeResp()
-        rev = self.R.Revolver(persist_state=False)
+        rev = R.Revolver(persist_state=False)
         try:
             names = rev.refresh_provider("gemini", "AIzaKey", use_cache=False)
             self.assertEqual(len(names), 2)
             by_model = {c["model"]: c for c in rev.get_status()}
-            self.assertEqual(by_model["gemini-2.5-flash"]["tier"], self.R.TIER_SPRINT)
-            self.assertEqual(by_model["gemini-2.5-pro"]["tier"], self.R.TIER_HEAVY)
+            self.assertEqual(by_model["gemini-2.5-flash"]["tier"], R.TIER_SPRINT)
+            self.assertEqual(by_model["gemini-2.5-pro"]["tier"], R.TIER_HEAVY)
             self.assertEqual(by_model["gemini-2.5-flash"]["provider"], "gemini")
             self.assertFalse(by_model["gemini-2.5-flash"]["pruned"])
         finally:
@@ -842,8 +839,10 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
     def test_prune_and_replace_flow(self):
         import time
         import requests
+        from pathlib import Path
 
-        rev = self.R.Revolver(persist_state=True, state_path=self.state_file)
+        state_file = str(Path(tempfile.mkdtemp()) / "chambers_state.json")
+        rev = R.Revolver(persist_state=True, state_path=state_file)
         rev.add_provider("groq", api_key="gsk_x", models=["llama-3.3-70b-versatile"])
         name = rev._chambers[0]["name"]
         store = rev._state_store
@@ -885,13 +884,16 @@ class TestPhase6UniversalDiscovery(unittest.TestCase):
         rev.close()
 
         # Persistence: a fresh engine sees the pruned flag.
-        rev2 = self.R.Revolver(persist_state=True, state_path=self.state_file)
+        rev2 = R.Revolver(persist_state=True, state_path=state_file)
         self.assertTrue(rev2._state_store.get(name).get("pruned"))
         rev2.close()
 
     def test_new_chamber_defaults_to_free_budget(self):
-        budget_file = str(self.tmp / "budget.json")
-        rev = self.R.Revolver(persist_state=False)
+        import tempfile
+        from pathlib import Path
+
+        budget_file = str(Path(tempfile.mkdtemp()) / "budget.json")
+        rev = R.Revolver(persist_state=False)
         rev.set_budget(limit_usd=10.0, config_path=budget_file)
         rev.add_provider("groq", api_key="gsk_x", models=["llama-3.3-70b-versatile"])
         name = rev._chambers[0]["name"]
