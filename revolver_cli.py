@@ -234,8 +234,8 @@ def build_revolver(
             print(f"⚠️  Could not register provider '{provider}': {exc}")
 
     if not rev._chambers:
-        print("⚠️  No API keys found. Set env vars (e.g. GROQ_API_KEY) or "
-              "~/.revolver/config.json, or add chambers manually.")
+        print(_c("⚠️  No API keys found. Set env vars (e.g. GROQ_API_KEY) or "
+              "~/.revolver/config.json, or add chambers manually.", "bright_yellow"))
 
     return rev
 
@@ -322,8 +322,362 @@ def print_panel(title: str, body: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Brain / Library Mode commands
+# UI / Animation helpers (ANSI colors, spinners, progress bars, banners)
 # ---------------------------------------------------------------------------
+
+import time as _ui_time
+import threading as _ui_threading
+
+# Global UI toggles (updated by main() from CLI flags).
+UI_COLOR: bool = True
+UI_ANIMATE: bool = True
+
+
+def _env_truthy(name: str) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _detect_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if _env_truthy("FORCE_COLOR"):
+        return True
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _detect_animate() -> bool:
+    if os.environ.get("NO_ANIMATE"):
+        return False
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+# Initialize from environment at import time.
+UI_COLOR = _detect_color()
+UI_ANIMATE = _detect_animate()
+
+
+class _Ansi:
+    """ANSI escape helpers that respect the global UI_COLOR toggle."""
+
+    _codes = {
+        "reset": 0, "bold": 1, "dim": 2, "italic": 3, "underline": 4,
+        "red": 31, "green": 32, "yellow": 33, "blue": 34, "magenta": 35,
+        "cyan": 36, "white": 37, "gray": 90,
+        "bright_red": 91, "bright_green": 92, "bright_yellow": 93,
+        "bright_blue": 94, "bright_magenta": 95, "bright_cyan": 96,
+        "bg_blue": 44, "bg_cyan": 46, "bg_magenta": 45,
+    }
+
+    @classmethod
+    def code(cls, name: str) -> str:
+        if not UI_COLOR:
+            return ""
+        n = cls._codes.get(name)
+        if n is None:
+            return ""
+        return f"\033[{n}m"
+
+    @classmethod
+    def style(cls, text: str, *names: str) -> str:
+        if not UI_COLOR or not names:
+            return text
+        prefix = "".join(cls.code(n) for n in names)
+        return f"{prefix}{text}{cls.code('reset')}"
+
+
+def _c(text: str, *names: str) -> str:
+    return _Ansi.style(text, *names)
+
+
+def set_ui(color: Optional[bool] = None, animate: Optional[bool] = None) -> None:
+    """Update global UI toggles."""
+    global UI_COLOR, UI_ANIMATE
+    if color is not None:
+        UI_COLOR = bool(color)
+    if animate is not None:
+        UI_ANIMATE = bool(animate)
+
+
+# Box-drawing helpers.
+BOX_TL = "╭"
+BOX_TR = "╮"
+BOX_BL = "╰"
+BOX_BR = "╯"
+BOX_H = "─"
+BOX_V = "│"
+BOX_ML = "├"
+BOX_MR = "┤"
+
+
+def print_panel(title: str, body: str, color: str = "cyan") -> None:
+    """Print a bordered panel with a colored title (cross-platform)."""
+    lines = body.splitlines() if body else [""]
+    width = max(len(title), max((len(_strip_ansi(l)) for l in lines), default=0)) + 4
+    border = _c(BOX_TL + BOX_H * width + BOX_TR, color, "bold")
+    print(border)
+    print(f"{_c(BOX_V, color)} {_c(title, color, 'bold'):<{width - 2 + (len(title) - len(_strip_ansi(title)))}} {_c(BOX_V, color)}")
+    print(_c(BOX_ML + BOX_H * width + BOX_MR, color))
+    for line in lines:
+        pad = width - 2 - len(_strip_ansi(line))
+        print(f"{_c(BOX_V, color)} {line}{' ' * max(0, pad)} {_c(BOX_V, color)}")
+    print(_c(BOX_BL + BOX_H * width + BOX_BR, color))
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+def print_banner(info: Optional[Dict[str, Any]] = None) -> None:
+    """Print the Revolver animated ASCII banner, optionally with context info."""
+    art = [
+        "  ██████╗ ███████╗██╗   ██╗ ██████╗ ██╗   ██╗███████╗██████╗ ",
+        "  ██╔══██╗██╔════╝██║   ██║██╔═══██╗██║   ██║██╔════╝██╔══██╗",
+        "  ██████╔╝█████╗  ██║   ██║██║   ██║██║   ██║█████╗  ██████╔╝",
+        "  ██╔══██╗██╔══╝  ╚██╗ ██╔╝██║   ██║╚██╗ ██╔╝██╔══╝  ██╔══██╗",
+        "  ██║  ██║███████╗ ╚████╔╝ ╚██████╔╝ ╚████╔╝ ███████╗██║  ██║",
+        "  ╚═╝  ╚═╝╚══════╝  ╚═══╝   ╚═════╝   ╚═══╝  ╚══════╝╚═╝  ╚═╝",
+    ]
+    colors = ["bright_cyan", "cyan", "bright_blue", "blue", "magenta", "bright_magenta"]
+    for i, line in enumerate(art):
+        print(_c(line, colors[i % len(colors)], "bold"))
+    print(_c("  ⚡ Self-Healing • Hedged Racing • Multi-Repo SWE Agent ⚡", "bright_yellow", "bold"))
+    if info:
+        for key, val in info.items():
+            print(_c(f"  {key}: ", "gray") + _c(str(val), "bright_cyan"))
+    print()
+
+
+def context_bar(pct: float, width: int = 10) -> str:
+    """Render a 10-cell block progress bar with color thresholds (Claude Code style)."""
+    pct = max(0.0, min(1.0, float(pct)))
+    filled = int(width * pct)
+    empty = width - filled
+    if pct >= 0.9:
+        color = "bright_red"
+    elif pct >= 0.7:
+        color = "bright_yellow"
+    else:
+        color = "bright_green"
+    bar = _c("█" * filled, color) + _c("░" * empty, "gray")
+    return f"[{bar}] {_c(f'{int(pct * 100)}%', color, 'bold')}"
+
+
+def health_bar(health: float, width: int = 20) -> str:
+    """Render a colored health bar for a chamber."""
+    health = max(0.0, min(100.0, float(health)))
+    filled = int(width * health / 100.0)
+    empty = width - filled
+    color = "bright_green" if health >= 70 else ("bright_yellow" if health >= 40 else "bright_red")
+    bar = _c("█" * filled, color) + _c("░" * empty, "gray")
+    return f"[{bar}] {_c(f'{health:5.1f}%', color, 'bold')}"
+
+
+def progress_bar(current: int, total: int, width: int = 28, label: str = "") -> None:
+    """Print an in-place progress bar."""
+    if total <= 0:
+        total = 1
+    pct = max(0.0, min(1.0, current / total))
+    filled = int(width * pct)
+    empty = width - filled
+    bar = _c("█" * filled, "bright_cyan") + _c("░" * empty, "gray")
+    text = f"\r{label} [{bar}] {_c(f'{int(pct * 100):3d}%', 'bright_cyan', 'bold')}"
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    if current >= total:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
+class Spinner:
+    """Animated spinner context manager. No-op animation when not a TTY."""
+
+    # Braille frames (80 ms/frame) — matches OpenCode/Continue reference.
+    FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    ASCII_FRAMES = ["|", "/", "-", "\\"]
+    # Rotating verbs/tips shown alongside the spinner (Claude Code style).
+    TIPS = [
+        "Thinking", "Reasoning", "Planning", "Drafting", "Checking",
+        "Verifying", "Synthesizing", "Refining",
+    ]
+
+    def __init__(
+        self,
+        text: str = "Working...",
+        show_elapsed: bool = True,
+        cancel_hint: str = "Ctrl+C to cancel",
+        reduced_motion: bool = False,
+    ):
+        self.text = text
+        self.show_elapsed = show_elapsed
+        self.cancel_hint = cancel_hint
+        self.reduced_motion = reduced_motion or (os.environ.get("REVOLVER_REDUCED_MOTION") == "1")
+        self._stop = _ui_threading.Event()
+        self._thread: Optional[_ui_threading.Thread] = None
+        self._started = _ui_time.monotonic()
+
+    def __enter__(self) -> "Spinner":
+        if self.reduced_motion or not UI_ANIMATE or not (hasattr(sys.stdout, "isatty") and sys.stdout.isatty()):
+            print(f"{_c('•', 'cyan')} {self.text}")
+            return self
+        self._started = _ui_time.monotonic()
+        self._thread = _ui_threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        try:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def update(self, text: str) -> None:
+        self.text = text
+
+    def _spin(self) -> None:
+        i = 0
+        frames = self.FRAMES if UI_COLOR else self.ASCII_FRAMES
+        while not self._stop.is_set():
+            frame = frames[i % len(frames)]
+            elapsed = _ui_time.monotonic() - self._started
+            tip = self.TIPS[(i // 10) % len(self.TIPS)]
+            parts = [f"\r{_c(frame, 'bright_cyan', 'bold')} {_c(self.text, 'bold')}"]
+            if self.show_elapsed:
+                parts.append(_c(f" ({elapsed:.1f}s)", 'gray'))
+            parts.append(_c(f"  · {tip}", 'dim'))
+            if self.cancel_hint:
+                parts.append(_c(f"  · {self.cancel_hint}", 'gray'))
+            try:
+                sys.stdout.write("".join(parts))
+                sys.stdout.write("\033[K")
+                sys.stdout.flush()
+            except Exception:
+                break
+            _ui_time.sleep(0.08)
+            i += 1
+
+
+# Theme: central color vocabulary (inspired by Claude Code / Aider).
+THEME = {
+    "accent": "bright_cyan",
+    "muted": "gray",
+    "success": "bright_green",
+    "warning": "bright_yellow",
+    "error": "bright_red",
+    "info": "cyan",
+}
+
+
+def scan_animation(width: int = 20, cycles: int = 2, delay: float = 0.04) -> None:
+    """Animate a marker scanning back and forth along a track (Aider-style)."""
+    if not UI_ANIMATE or not (hasattr(sys.stdout, "isatty") and sys.stdout.isatty()):
+        return
+    track = list("─" * width)
+    pos = 0
+    direction = 1
+    steps = cycles * (width - 1) * 2
+    for _ in range(steps):
+        line = list(track)
+        if 0 <= pos < width:
+            line[pos] = _c("●", "bright_cyan", "bold")
+        sys.stdout.write("\r" + "".join(line))
+        sys.stdout.flush()
+        _ui_time.sleep(delay)
+        pos += direction
+        if pos >= width - 1 or pos <= 0:
+            direction *= -1
+    sys.stdout.write("\r" + " " * width + "\r")
+    sys.stdout.flush()
+
+
+def approval_prompt(title: str, options: List[str]) -> int:
+    """
+    Render a scannable approval prompt with numbered choices (Claude Code style).
+    Returns the 0-based index of the chosen option, or -1 on cancel.
+    """
+    print()
+    print(_c("┌─ " + title, "bright_yellow", "bold"))
+    for i, opt in enumerate(options, start=1):
+        print(_c(f"│  [{i}] {opt}", "bright_yellow"))
+    print(_c("└─ " + "Choose (number) or Enter to cancel", "gray"))
+    try:
+        raw = input(_c("› ", "bright_cyan", "bold")).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return -1
+    if not raw:
+        return -1
+    try:
+        idx = int(raw)
+    except ValueError:
+        return -1
+    if 1 <= idx <= len(options):
+        return idx - 1
+    return -1
+
+
+class LiveTable:
+    """Redraw a small table in place (for status dashboards)."""
+
+    def __init__(self, headers: List[str]):
+        self.headers = headers
+        self._prev = 0
+
+    def render(self, rows: List[List[Any]]) -> None:
+        lines = ["  ".join(str(h).ljust(12) for h in self.headers)]
+        for row in rows:
+            lines.append("  ".join(str(c).ljust(12) for c in row))
+        text = "\n".join(lines)
+        if not (hasattr(sys.stdout, "isatty") and sys.stdout.isatty()):
+            print(text)
+            return
+        if self._prev:
+            sys.stdout.write(f"\x1b[{self._prev}F")
+        for line in lines:
+            sys.stdout.write("\x1b[2K" + line + "\n")
+        sys.stdout.flush()
+        self._prev = len(lines)
+
+    def close(self) -> None:
+        self._prev = 0
+
+
+def type_text(text: str, delay: float = 0.008) -> None:
+    """Print text with a subtle typing animation."""
+    if not UI_ANIMATE or not (hasattr(sys.stdout, "isatty") and sys.stdout.isatty()):
+        print(text)
+        return
+    for ch in text:
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+        _ui_time.sleep(delay)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def confirm_action(prompt: str, default: bool = False) -> bool:
+    """Ask the user for confirmation (styled)."""
+    suffix = _c(" [Y/n] ", "bright_yellow") if default else _c(" [y/N] ", "bright_yellow")
+    try:
+        answer = input(_c(prompt, "bold") + suffix).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\n" + _c("❌ Cancelled.", "bright_red"))
+        return False
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
 
 def cmd_ask(args: argparse.Namespace) -> int:
     """revolver ask — send a prompt directly to Revolver (supports pipes & streaming)."""
@@ -366,14 +720,16 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     try:
         if getattr(args, "stream", False):
-            chunks = rev.ask(full_prompt, system_prompt=getattr(args, "system", None), stream=True)
+            with Spinner("Streaming response..."):
+                chunks = rev.ask(full_prompt, system_prompt=getattr(args, "system", None), stream=True)
             for chunk in chunks:
                 sys.stdout.write(chunk)
                 sys.stdout.flush()
             sys.stdout.write("\n")
         else:
-            reply = rev.ask(full_prompt, system_prompt=getattr(args, "system", None))
-            print(reply)
+            with Spinner("Thinking with Revolver..."):
+                reply = rev.ask(full_prompt, system_prompt=getattr(args, "system", None))
+            print(_c("🤖 ", "bright_cyan", "bold") + str(reply))
         return 0
     except BudgetExceeded as exc:
         print(f"⚠️  Budget exhausted: {exc}", file=sys.stderr)
@@ -389,43 +745,54 @@ def cmd_status(args: argparse.Namespace) -> int:
     chambers = rev.get_status()
 
     if not chambers:
-        print("🔫 Revolver System — no chambers registered.")
+        print(_c("🔫 Revolver System — no chambers registered.", "bright_yellow", "bold"))
         return 0
 
-    print("\n🔫 Revolver System — Chamber Status\n")
+    print()
+    print_banner() if False else None
+    print(_c("🔫 Revolver System — Chamber Status", "bright_cyan", "bold"))
+    print(_c("─" * 60, "gray"))
     for ch in chambers:
         lat = f"{ch['avg_latency_ms']}ms" if ch["avg_latency_ms"] is not None else "N/A"
         last = f"{ch['last_latency_ms']}ms" if ch["last_latency_ms"] is not None else "N/A"
-        print(f"  • {ch['name']} [{ch['model']}]")
-        print(f"      Health : {ch['health']}%  ({ch['status']})")
-        print(f"      AvgLat : {lat}  |  LastLat : {last}")
-        print(f"      Succ/Fail: {ch['successes']}/{ch['failures']}")
+        status_color = "bright_green" if ch["status"] == "healthy" else ("bright_yellow" if ch["status"] == "cooling" else "bright_red")
+        print(f"  {_c('•', 'bright_cyan', 'bold')} {_c(ch['name'], 'bold')} {_c('[' + str(ch['model']) + ']', 'gray')}")
+        print(f"      Health : {health_bar(ch['health'])}  {_c('(' + str(ch['status']) + ')', status_color)}")
+        print(f"      AvgLat : {_c(lat, 'cyan')}  |  LastLat : {_c(last, 'cyan')}")
+        print(f"      Succ/Fail: {_c(str(ch['successes']), 'bright_green')}/{_c(str(ch['failures']), 'bright_red')}")
         print(f"      Tokens : {ch['prompt_tokens']} prompt / {ch['completion_tokens']} completion")
-        print(f"      Cost   : ${ch['cost_usd']:.6f}")
+        print(f"      Cost   : {_c('$' + format(ch['cost_usd'], '.6f'), 'bright_yellow')}")
         if ch["cooldown_remaining"] > 0:
-            print(f"      Cooldown: {ch['cooldown_remaining']}s remaining")
+            print(f"      Cooldown: {_c(str(ch['cooldown_remaining']) + 's remaining', 'bright_red')}")
         print()
 
     # Engine metrics.
     metrics = rev.get_metrics()
-    print("📊 Engine Metrics:")
-    print(f"      Total requests : {metrics['total_requests']}")
-    print(f"      Hedged saved   : {metrics['calls_saved']} calls")
-    print(f"      Hedge efficiency: {metrics['hedge_efficiency_pct']}%")
-    print(f"      Total cost     : ${metrics['total_cost_usd']:.6f}")
-    print(f"      Race mode      : {metrics['race_mode']}")
+    print(_c("📊 Engine Metrics:", "bright_magenta", "bold"))
+    print(f"      Total requests  : {_c(str(metrics['total_requests']), 'bright_cyan')}")
+    print(f"      Hedged saved    : {_c(str(metrics['calls_saved']) + ' calls', 'bright_green')}")
+    print(f"      Hedge efficiency: {_c(str(metrics['hedge_efficiency_pct']) + '%', 'bright_green')}")
+    print(f"      Total cost      : {_c('$' + format(metrics['total_cost_usd'], '.6f'), 'bright_yellow')}")
+    print(f"      Race mode       : {_c(str(metrics['race_mode']), 'cyan')}")
 
     # Budget status.
     budget = rev.get_budget_status()
     if budget.get("budget_configured"):
-        print("\n💰 Budget Guard:")
-        print(f"      Cycle   : {budget['cycle_type']}")
-        print(f"      Limit   : ${budget['limit_usd']}")
-        print(f"      Spent   : ${budget['spent_usd']}")
+        print()
+        print(_c("💰 Budget Guard:", "bright_yellow", "bold"))
+        print(f"      Cycle    : {budget['cycle_type']}")
+        print(f"      Limit    : ${budget['limit_usd']}")
+        print(f"      Spent    : ${budget['spent_usd']}")
         print(f"      Remaining: ${budget['remaining_usd']}")
-        print(f"      Warning : {budget['warning_threshold_pct']}%")
+        print(f"      Warning  : {budget['warning_threshold_pct']}%")
 
     return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    """revolver dashboard — animated overview of chambers, metrics, and budget."""
+    print_banner()
+    return cmd_status(args)
 
 
 def cmd_budget(args: argparse.Namespace) -> int:
@@ -548,24 +915,27 @@ def cmd_discover(args: argparse.Namespace) -> int:
     use_cache = not getattr(args, "no_cache", False)
     force = getattr(args, "force", False)
 
-    print("\n🔍 Revolver — Universal Provider Discovery\n")
+    print()
+    print(_c("🔍 Revolver — Universal Provider Discovery", "bright_cyan", "bold"))
+    print()
     total_chambers = 0
-    for target in targets:
+    for idx, target in enumerate(targets, start=1):
         provider = target["provider"]
         api_key = target["api_key"]
         base_url = target["base_url"]
         resolved = detect_provider(api_key=api_key, base_url=base_url, provider_hint=provider)
         try:
-            names = rev.refresh_provider(
-                provider,
-                api_key,
-                base_url=base_url,
-                use_cache=use_cache,
-                force_refresh=force,
-                tier=getattr(args, "tier", None),
-            )
+            with Spinner(f"Discovering {provider}..."):
+                names = rev.refresh_provider(
+                    provider,
+                    api_key,
+                    base_url=base_url,
+                    use_cache=use_cache,
+                    force_refresh=force,
+                    tier=getattr(args, "tier", None),
+                )
         except Exception as exc:
-            print(f"  ❌ {provider}: {exc}")
+            print(_c(f"  ❌ {provider}: {exc}", "bright_red"))
             continue
 
         models = discover_provider_models(
@@ -578,8 +948,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
         total_chambers += len(names)
         proto = resolved["protocol"]
         endpoint = resolved["base_url"] or "(default)"
-        print(f"  • {provider} [{proto}] @ {endpoint}")
-        print(f"      models discovered: {len(models)}  (sprint={tier_counts['sprint']}, "
+        print(f"  {_c('•', 'bright_cyan', 'bold')} {_c(provider, 'bold')} {_c('[' + proto + ']', 'gray')} @ {endpoint}")
+        print(f"      models discovered: {_c(str(len(models)), 'bright_cyan')}  (sprint={tier_counts['sprint']}, "
               f"heavy={tier_counts['heavy']}, any={tier_counts['any']})")
         if models:
             preview = ", ".join(models[:5])
@@ -603,7 +973,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
     force = getattr(args, "force", False)
 
     mode = "APPLY" if apply else "DRY-RUN"
-    print(f"\n🧹 Revolver — Dead-Model Pruning ({mode})\n")
+    print()
+    print(_c(f"🧹 Revolver — Dead-Model Pruning ({mode})", "bright_cyan", "bold"))
+    print()
     print(f"   Thresholds: max_down_days={max_days}, "
           f"min_consecutive_failures={DEFAULT_MIN_CONSECUTIVE_FAILURES}, force={force}")
 
@@ -1375,9 +1747,10 @@ class SWEAgent:
         context = "\n".join(context_parts)
 
         # Plan phase (heavy tier).
-        print("\n🎯 Plan phase — generating implementation plan...")
-        plan = self._llm_plan(task, context)
-        print(f"📋 Plan:\n{plan}\n")
+        print(_c("\n🎯 Plan phase — generating implementation plan...", "bright_cyan", "bold"))
+        with Spinner("Planning with Revolver..."):
+            plan = self._llm_plan(task, context)
+        print(_c(f"📋 Plan:\n{plan}\n", "bright_yellow"))
 
         # Execute & verify loop.
         while self.step < self.max_steps:
@@ -1463,10 +1836,18 @@ def cmd_agent(args: argparse.Namespace) -> int:
     workspace_root = Path(args.workspace).resolve() if args.workspace else Path.cwd()
     workspace = MultiRepoWorkspace(workspace_root)
 
-    print("\n🤖 Revolver Agent — Interactive Mode")
-    print(f"   Workspace: {workspace.primary.root}")
-    print("   Commands: /help | /status | /budget | /clear | /diff | /swe <task> | /run <cmd> |")
-    print("             /ls <path> | /read <path> | /write <path> | /edit <path> | /undo | /quit\n")
+    _ver = "1.4.1"
+    try:
+        import revolver as _r
+        _ver = _r.__version__
+    except Exception:
+        pass
+    print_banner({"Version": _ver, "Workspace": workspace.primary.root})
+    print(_c("🤖 Revolver Agent — Interactive Mode", "bright_cyan", "bold"))
+    print(_c(f"   Workspace: {workspace.primary.root}", "gray"))
+    print(_c("   Commands: /help | /status | /budget | /clear | /diff | /swe <task> | /run <cmd> |", "gray"))
+    print(_c("             /ls <path> | /read <path> | /write <path> | /edit <path> | /undo | /quit", "gray"))
+    print()
 
     rev = build_revolver(race_mode=args.race_mode)
     tag_chambers_by_tier(rev)
@@ -1475,9 +1856,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
     while True:
         try:
-            user_input = input("🔫 > ").strip()
+            user_input = input(_c("🔫 > ", "bright_cyan", "bold")).strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n👋 Agent exited.")
+            print("\n" + _c("👋 Agent exited.", "bright_yellow", "bold"))
             return 0
 
         if not user_input:
@@ -1487,15 +1868,16 @@ def cmd_agent(args: argparse.Namespace) -> int:
             return 0
 
         if user_input in ("/help", "help", "?"):
-            print("\n" + "=" * 62)
-            print("🤖 REVOLVER AGENT — INTERACTIVE COMMANDS")
-            print("=" * 62)
-            print("SWE & Coding:")
+            print()
+            print(_c("═" * 62, "bright_cyan", "bold"))
+            print(_c("🤖 REVOLVER AGENT — INTERACTIVE COMMANDS", "bright_cyan", "bold"))
+            print(_c("═" * 62, "bright_cyan", "bold"))
+            print(_c("SWE & Coding:", "bright_yellow", "bold"))
             print("  /swe <task>                  Run autonomous plan → execute → verify loop")
             print("  /undo                        Undo last workspace file modification")
             print("  /diff [alias]                View git diff of repo (default: primary)")
             print("  /run <cmd>                   Run shell command in workspace repo")
-            print("Workspace & Files:")
+            print(_c("Workspace & Files:", "bright_yellow", "bold"))
             print("  /ls [alias:path]             List files in directory")
             print("  /read <alias:path>           Display file contents")
             print("  /write <alias:path>          Write/create file interactively")
@@ -1503,16 +1885,16 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("  /repo list                   List registered repositories")
             print("  /repo add <alias> <path>     Mount a new repository")
             print("  /repo remove <alias>         Unmount a repository")
-            print("Brain & Providers:")
+            print(_c("Brain & Providers:", "bright_yellow", "bold"))
             print("  /status                      Show live chamber health, latency, & cost")
             print("  /budget                      Show current BudgetGuard spending & limits")
             print("  /discover                    Refresh models & discover new chambers")
             print("  /prune [--days N] [--apply]  Detect and prune dead model endpoints")
-            print("Session:")
+            print(_c("Session:", "bright_yellow", "bold"))
             print("  /clear                       Clear terminal screen")
             print("  /quit, /exit                 Exit interactive agent session")
             print("  <message>                    Send prompt directly to Revolver brain")
-            print("=" * 62 + "\n")
+            print(_c("═" * 62, "bright_cyan", "bold") + "\n")
             continue
 
         if user_input == "/status":
@@ -1743,19 +2125,20 @@ def cmd_agent(args: argparse.Namespace) -> int:
             continue
 
         # --- Natural language: use Revolver as the brain ---
-        print("   (thinking with Revolver...)")
         try:
-            reply = rev.ask(user_input)
+            with Spinner("Thinking with Revolver..."):
+                reply = rev.ask(user_input)
         except BudgetExceeded as exc:
-            print(f"⚠️  Budget exhausted: {exc}")
+            print(_c(f"⚠️  Budget exhausted: {exc}", "bright_red", "bold"))
             for opt in exc.options:
-                print(f"      • {opt['label']} ({opt['action']})")
+                print(f"      {_c('•', 'bright_yellow')} {opt['label']} ({opt['action']})")
             continue
         except Exception as exc:
-            print(f"❌ Revolver error: {exc}")
+            print(_c(f"❌ Revolver error: {exc}", "bright_red"))
             continue
 
-        print(f"\n🤖 {reply}\n")
+        type_text(_c("🤖 ", "bright_cyan", "bold") + str(reply))
+        print()
 
 
 def cmd_swe(args: argparse.Namespace) -> int:
@@ -1782,10 +2165,11 @@ def cmd_swe(args: argparse.Namespace) -> int:
     agent = SWEAgent(workspace, rev, max_steps=args.max_steps, auto=args.auto)
     test_cmds = args.test_cmd.split(",") if args.test_cmd else None
 
-    print(f"\n🚀 Revolver SWE Agent — Autonomous Mode")
-    print(f"   Task: {args.task}")
-    print(f"   Workspace: {workspace.primary.root}")
-    print(f"   Max steps: {args.max_steps} | Auto: {args.auto}")
+    print_banner()
+    print(_c("🚀 Revolver SWE Agent — Autonomous Mode", "bright_cyan", "bold"))
+    print(_c(f"   Task: {args.task}", "bright_yellow"))
+    print(_c(f"   Workspace: {workspace.primary.root}", "gray"))
+    print(_c(f"   Max steps: {args.max_steps} | Auto: {args.auto}", "gray"))
     if args.repo:
         print(f"   Repos: {', '.join(workspace.repos.keys())}")
 
@@ -2021,6 +2405,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="revolver",
         description="Revolver System — Full Autonomous SWE & Multi-Repo Agent (Linux & Windows)",
     )
+    parser.add_argument("--no-color", action="store_true", help="Disable colored output")
+    parser.add_argument("--no-animate", action="store_true", help="Disable animations")
     sub = parser.add_subparsers(dest="command", help="Available commands")
 
     # --- ask ---
@@ -2036,6 +2422,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Show chamber health, latency, cost")
     p_status.add_argument("--budget-limit", type=float, default=None, help="Optional budget limit for this check")
     p_status.set_defaults(func=cmd_status)
+
+    p_dashboard = sub.add_parser("dashboard", help="Animated dashboard of chambers, metrics, and budget")
+    p_dashboard.add_argument("--budget-limit", type=float, default=None, help="Optional budget limit for this check")
+    p_dashboard.set_defaults(func=cmd_dashboard)
 
     # --- budget ---
     p_budget = sub.add_parser("budget", help="View / configure on-device budget guard")
@@ -2102,7 +2492,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    set_ui(color=not getattr(args, "no_color", False), animate=not getattr(args, "no_animate", False))
+    # If --no-color given, also disable animation.
+    if getattr(args, "no_color", False):
+        set_ui(animate=False)
+
     if not args.command:
+        print_banner()
         parser.print_help()
         return 1
 
