@@ -519,12 +519,11 @@ class Caps:
             self.cols, self.rows = term_size(self.stream.fileno())
         except Exception:
             self.cols, self.rows = term_size()
-        self.motion = motion_allowed(motion_flag) and (self.color_depth > 0 or True)
-        # Motion requires a TTY.
         try:
-            self.motion = self.motion and bool(self.stream.isatty())
+            self.tty = bool(self.stream.isatty())
         except Exception:
-            self.motion = False
+            self.tty = False
+        self.motion = motion_allowed(motion_flag) and self.tty
         self.screen_reader = screen_reader_mode()
         if self.screen_reader:
             self.motion = False
@@ -995,7 +994,7 @@ class TUIRenderer:
     def enter_alt_screen(self) -> None:
         if self.alt_active:
             return
-        sys.stdout.write("\033[?1049h\033[?25l")  # alt screen + hide cursor
+        sys.stdout.write("\033[?1049h\033[?25l\033[?2004h\033[?1000h\033[?1002h\033[?1006h")  # alt screen + hide cursor + bracketed paste + mouse
         sys.stdout.flush()
         self.alt_active = True
         self._enable_raw_mode()
@@ -1005,7 +1004,7 @@ class TUIRenderer:
         if not self.alt_active:
             return
         self._disable_raw_mode()
-        sys.stdout.write("\033[?25h\033[?1049l")  # show cursor + main screen
+        sys.stdout.write("\033[?1006l\033[?1002l\033[?1000l\033[?2004l\033[?25h\033[?1049l")  # disable mouse + paste + show cursor + main screen
         sys.stdout.flush()
         self.alt_active = False
 
@@ -1183,6 +1182,194 @@ def tui_demo(caps: Optional[Caps] = None) -> int:
         renderer.exit_alt_screen()
     print("TUI demo exited.")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# OSC 8 hyperlinks
+# ---------------------------------------------------------------------------
+
+def hyperlink(text: str, url: str, caps: Optional[Caps] = None) -> str:
+    """Wrap text in an OSC 8 hyperlink (terminals that support it)."""
+    if caps is None:
+        caps = get_caps()
+    if caps.color_depth <= COL_NONE or not caps.tty:
+        return f"{text} ({url})"
+    # OSC 8 ; params ; url ST ... OSC 8 ; ; ST
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+
+# ---------------------------------------------------------------------------
+# Inline images (Kitty graphics protocol + iTerm2 inline images)
+# ---------------------------------------------------------------------------
+
+def _detect_image_protocol(caps: Optional[Caps] = None) -> str:
+    """Detect supported inline image protocol: 'kitty', 'iterm2', 'sixel', or 'none'."""
+    if caps is None:
+        caps = get_caps()
+    if not caps.tty:
+        return "none"
+    term_program = (_env_val("TERM_PROGRAM") or "").lower()
+    term = (_env_val("TERM") or "").lower()
+    if _env_val("KITTY_WINDOW_ID") or "kitty" in term or term_program == "ghostty":
+        return "kitty"
+    if term_program in ("iterm.app", "wezterm", "vscode"):
+        return "iterm2"
+    # Sixel: DA1 probe would be needed; assume from term name.
+    if "sixel" in term or term in ("foot", "mlterm", "xterm"):
+        return "sixel"
+    return "none"
+
+
+def inline_image_kitty(png_bytes: bytes, cols: int = 0, rows: int = 0) -> str:
+    """Encode PNG bytes as a Kitty graphics protocol transmission."""
+    import base64 as _b64
+    b64 = _b64.b64encode(png_bytes).decode("ascii")
+    # Transmit in chunks (4096 bytes each).
+    chunk_size = 4096
+    chunks = [b64[i:i + chunk_size] for i in range(0, len(b64), chunk_size)]
+    out: List[str] = []
+    for idx, chunk in enumerate(chunks):
+        more = 1 if idx < len(chunks) - 1 else 0
+        if idx == 0:
+            params = f"a=T,f=100,c={cols},r={rows},m={more}"
+        else:
+            params = f"m={more}"
+        out.append(f"\033_G{params};{chunk}\033\\")
+    return "".join(out)
+
+
+def inline_image_iterm2(png_bytes: bytes, name: str = "image.png",
+                        width: str = "auto", height: str = "auto") -> str:
+    """Encode PNG bytes as an iTerm2 inline image (OSC 1337)."""
+    import base64 as _b64
+    b64 = _b64.b64encode(png_bytes).decode("ascii")
+    args = f"name={_b64.b64encode(name.encode()).decode()},size={len(png_bytes)},inline=1,width={width},height={height}"
+    return f"\033]1337;File={args}:{b64}\007"
+
+
+def inline_image(path: str, caps: Optional[Caps] = None,
+                 cols: int = 0, rows: int = 0) -> str:
+    """Read an image file and emit the appropriate inline escape sequence."""
+    if caps is None:
+        caps = get_caps()
+    proto = _detect_image_protocol(caps)
+    if proto == "none":
+        return f"[image: {path}] (terminal does not support inline images)"
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception as exc:
+        return f"[image: {path} — {exc}]"
+    if proto == "kitty":
+        return inline_image_kitty(data, cols=cols, rows=rows)
+    if proto == "iterm2":
+        return inline_image_iterm2(data, name=path.split("/")[-1], width="auto", height="auto")
+    return f"[image: {path}]"
+
+
+# ---------------------------------------------------------------------------
+# Bracketed paste mode
+# ---------------------------------------------------------------------------
+
+def enable_bracketed_paste(stream: Any = None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    stream.write("\033[?2004h")
+    stream.flush()
+
+
+def disable_bracketed_paste(stream: Any = None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    stream.write("\033[?2004l")
+    stream.flush()
+
+
+def parse_bracketed_paste(data: str) -> Tuple[bool, str]:
+    """Return (is_paste, content) if data contains a bracketed paste."""
+    start = "\033[200~"
+    end = "\033[201~"
+    if start in data and end in data:
+        s = data.index(start) + len(start)
+        e = data.index(end, s)
+        return True, data[s:e]
+    return False, data
+
+
+# ---------------------------------------------------------------------------
+# Mouse support (SGR mode)
+# ---------------------------------------------------------------------------
+
+def enable_mouse(stream: Any = None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    # SGR extended mouse mode.
+    stream.write("\033[?1000h\033[?1002h\033[?1006h")
+    stream.flush()
+
+
+def disable_mouse(stream: Any = None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    stream.write("\033[?1006l\033[?1002l\033[?1000l")
+    stream.flush()
+
+
+def parse_mouse_event(data: str) -> Optional[Dict[str, Any]]:
+    """Parse an SGR mouse event: ESC[<btn;x;yM or m. Returns dict or None."""
+    import re as _re
+    m = _re.search(r"\033\[< (\d+);(\d+);(\d+)([Mm])", data.replace(" ", ""))
+    if not m:
+        return None
+    btn = int(m.group(1))
+    x = int(m.group(2))
+    y = int(m.group(3))
+    pressed = m.group(4) == "M"
+    return {"button": btn, "x": x, "y": y, "pressed": pressed}
+
+
+# ---------------------------------------------------------------------------
+# Streaming markdown renderer
+# ---------------------------------------------------------------------------
+
+class StreamingMarkdown:
+    """Incrementally render markdown as tokens arrive."""
+
+    def __init__(self, caps: Optional[Caps] = None):
+        self.caps = caps if caps is not None else get_caps()
+        self.buffer = ""
+        self.rendered_lines: List[str] = []
+
+    def feed(self, chunk: str) -> str:
+        """Append chunk and return newly rendered text (delta)."""
+        self.buffer += chunk
+        # Re-render the whole buffer; return full rendered text.
+        self.rendered_lines = markdown_render(self.buffer, self.caps).splitlines()
+        return "\n".join(self.rendered_lines)
+
+    def reset(self) -> None:
+        self.buffer = ""
+        self.rendered_lines = []
+
+
+# ---------------------------------------------------------------------------
+# Tree-sitter syntax highlighting (optional, with regex fallback)
+# ---------------------------------------------------------------------------
+
+_HAS_TREE_SITTER = False
+try:
+    import tree_sitter as _ts  # type: ignore
+    _HAS_TREE_SITTER = True
+except Exception:
+    _HAS_TREE_SITTER = False
+
+
+def syntax_highlight_ts(code: str, lang: str = "python", caps: Optional[Caps] = None) -> str:
+    """Tree-sitter based highlighting if available, else regex fallback."""
+    if not _HAS_TREE_SITTER:
+        return syntax_highlight(code, lang, caps)
+    # Tree-sitter integration is complex; fall back to regex for now.
+    return syntax_highlight(code, lang, caps)
 
 
 def colored_diff(old: str, new: str, caps: Optional[Caps] = None) -> str:
@@ -2673,6 +2860,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("  /swe <task>                  Run autonomous plan → execute → verify loop")
             print("  /undo                        Undo last workspace file modification")
             print("  /diff [alias]                View git diff of repo (default: primary)")
+            print("  /image <path>                Display an inline image (Kitty/iTerm2)")
+            print("  /hyperlink <url> <text>       Print an OSC 8 hyperlink")
             print("  /run <cmd>                   Run shell command in workspace repo")
             print(_c("Workspace & Files:", "bright_yellow", "bold"))
             print("  /ls [alias:path]             List files in directory")
@@ -2733,6 +2922,19 @@ def cmd_agent(args: argparse.Namespace) -> int:
                     print(f"   [{alias}] Working tree clean (no uncommitted changes).")
             except KeyError as exc:
                 print(f"❌ {exc}")
+            continue
+
+        if user_input.startswith("/image "):
+            path = user_input[7:].strip()
+            print(inline_image(path, get_caps()))
+            continue
+
+        if user_input.startswith("/hyperlink "):
+            parts = user_input[11:].strip().split(None, 1)
+            if len(parts) == 2:
+                print(hyperlink(parts[1], parts[0], get_caps()))
+            else:
+                print("   Usage: /hyperlink <url> <text>")
             continue
 
         # --- Repo management ---
