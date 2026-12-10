@@ -827,6 +827,150 @@ def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Syntax highlighting (regex-based, dependency-free)
+# ---------------------------------------------------------------------------
+
+_SYNTAX_KEYWORDS: Dict[str, List[str]] = {
+    "python": ["def", "class", "import", "from", "return", "if", "else", "elif", "for", "while",
+               "try", "except", "finally", "with", "as", "pass", "break", "continue", "lambda",
+               "True", "False", "None", "and", "or", "not", "in", "is", "async", "await", "yield"],
+    "js": ["function", "const", "let", "var", "return", "if", "else", "for", "while", "class",
+           "import", "export", "from", "async", "await", "try", "catch", "finally", "throw",
+           "new", "this", "true", "false", "null", "undefined"],
+    "go": ["func", "package", "import", "return", "if", "else", "for", "range", "type", "struct",
+           "interface", "var", "const", "defer", "go", "chan", "select", "case", "default",
+           "true", "false", "nil", "map"],
+    "rust": ["fn", "let", "mut", "const", "struct", "enum", "impl", "trait", "pub", "use",
+             "mod", "return", "if", "else", "for", "while", "match", "Some", "None", "Ok",
+             "Err", "true", "false"],
+    "generic": ["if", "else", "for", "while", "return", "true", "false", "null", "class", "function"],
+}
+
+
+def _detect_lang(path: str) -> str:
+    ext = (path.rsplit(".", 1)[-1].lower() if "." in path else "")
+    mapping = {
+        "py": "python", "js": "js", "ts": "js", "jsx": "js", "tsx": "js",
+        "go": "go", "rs": "rust", "java": "generic", "c": "generic", "cpp": "generic",
+        "rb": "generic", "sh": "generic",
+    }
+    return mapping.get(ext, "generic")
+
+
+def syntax_highlight(code: str, lang: str = "generic", caps: Optional[Caps] = None) -> str:
+    """Apply keyword/string/comment coloring to source code."""
+    if caps is None:
+        caps = get_caps()
+    if caps.color_depth <= COL_NONE:
+        return code
+    keywords = _SYNTAX_KEYWORDS.get(lang, _SYNTAX_KEYWORDS["generic"])
+    out_lines: List[str] = []
+    for line in code.splitlines():
+        # Comments (Python/JS style).
+        comment_idx = -1
+        for marker in ("#", "//"):
+            idx = line.find(marker)
+            if idx != -1 and (comment_idx == -1 or idx < comment_idx):
+                comment_idx = idx
+        code_part = line if comment_idx == -1 else line[:comment_idx]
+        comment_part = "" if comment_idx == -1 else line[comment_idx:]
+        # Strings (double/single quotes) — simple.
+        result = code_part
+        # Highlight strings.
+        def repl_str(m: re.Match) -> str:
+            return colorize_rgb((180, 220, 120), caps) + m.group(0) + "\033[0m"
+        result = re.sub(r'"[^"]*"|\'[^\']*\'', repl_str, result)
+        # Highlight numbers.
+        result = re.sub(r'\b\d+(\.\d+)?\b', lambda m: colorize_rgb((255, 200, 100), caps) + m.group(0) + "\033[0m", result)
+        # Highlight keywords.
+        for kw in keywords:
+            result = re.sub(r'\b' + re.escape(kw) + r'\b',
+                            lambda m, k=kw: colorize_rgb((120, 180, 255), caps) + m.group(0) + "\033[0m",
+                            result)
+        if comment_part:
+            result += colorize_rgb((100, 100, 100), caps) + comment_part + "\033[0m"
+        out_lines.append(result)
+    return "\n".join(out_lines)
+
+
+def colorize_git_diff(text: str, caps: Optional[Caps] = None) -> str:
+    """Colorize raw git diff output."""
+    if caps is None:
+        caps = get_caps()
+    out: List[str] = []
+    for line in text.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            out.append(_c(line, "bright_cyan", "bold"))
+        elif line.startswith("@@"):
+            out.append(_c(line, "bright_magenta"))
+        elif line.startswith("+"):
+            bg = colorize_rgb((20, 50, 20), caps, bg=True) if caps.color_depth > 0 else ""
+            out.append(bg + _c(line, "bright_green") + "\033[0m")
+        elif line.startswith("-"):
+            bg = colorize_rgb((60, 20, 20), caps, bg=True) if caps.color_depth > 0 else ""
+            out.append(bg + _c(line, "bright_red") + "\033[0m")
+        elif line.startswith("diff ") or line.startswith("index "):
+            out.append(_c(line, "bright_yellow", "bold"))
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def fuzzy_filter(items: List[str], query: str) -> List[str]:
+    """Simple fuzzy filter: case-insensitive subsequence match, sorted by score."""
+    q = query.lower().strip()
+    if not q:
+        return list(items)
+    results: List[Tuple[int, str]] = []
+    for item in items:
+        low = item.lower()
+        # subsequence check
+        qi = 0
+        score = 0
+        last_pos = -1
+        for i, ch in enumerate(low):
+            if qi < len(q) and ch == q[qi]:
+                score += 10
+                if last_pos != -1 and i == last_pos + 1:
+                    score += 5  # consecutive bonus
+                if i == 0 or low[i - 1] in " _-/":
+                    score += 8  # boundary bonus
+                qi += 1
+                last_pos = i
+        if qi == len(q):
+            results.append((score, item))
+    results.sort(key=lambda x: -x[0])
+    return [r[1] for r in results]
+
+
+def resolve_at_files(text: str, workspace: Any) -> str:
+    """Replace @path references in text with file content snippets."""
+    import re as _re
+    def repl(m: re.Match) -> str:
+        spec = m.group(1)
+        try:
+            alias, rel = workspace.resolve_repo_path(spec)
+            repo = workspace.get_repo(alias)
+            content = repo.read_file(rel)
+            lang = _detect_lang(rel)
+            highlighted = syntax_highlight(content, lang, get_caps())
+            return f"\n--- @{spec} ---\n{highlighted}\n--- end @{spec} ---\n"
+        except Exception as exc:
+            return f"\n(@{spec}: {exc})\n"
+    return _re.sub(r"@(\S+)", repl, text)
+
+
+def command_palette(commands: List[Tuple[str, str]], query: str = "") -> List[Tuple[str, str]]:
+    """Filter command list by query (fuzzy on name+description)."""
+    if not query:
+        return list(commands)
+    names = [c[0] for c in commands]
+    filtered_names = fuzzy_filter(names, query)
+    name_set = set(filtered_names)
+    return [c for c in commands if c[0] in name_set]
+
+
 def colored_diff(old: str, new: str, caps: Optional[Caps] = None) -> str:
     """Render a simple line-based diff with colored +/- and background."""
     if caps is None:
@@ -2328,6 +2472,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("  /clear                       Clear terminal screen")
             print("  /quit, /exit                 Exit interactive agent session")
             print("  <message>                    Send prompt directly to Revolver brain")
+            print("  @path                       Inject file content into prompt (e.g. @src/main.py)")
+            print("  /<partial>                  Fuzzy command palette")
             print(_c("═" * 62, "bright_cyan", "bold") + "\n")
             continue
 
@@ -2359,7 +2505,9 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 repo = workspace.get_repo(alias)
                 code, out, err = repo.run_command("git diff", confirm=False)
                 if out:
-                    print(f"\n--- [{alias}] git diff ---\n{out}\n--- end diff ---\n")
+                    print(f"\n--- [{alias}] git diff ---")
+                    print(colorize_git_diff(out, get_caps()))
+                    print("--- end diff ---\n")
                 elif err:
                     print(f"⚠️ {err}")
                 else:
@@ -2413,7 +2561,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
             try:
                 repo = workspace.get_repo(alias)
                 content = repo.read_file(rel_path)
-                print(f"\n--- [{alias}] {rel_path} ---\n{content}\n--- end ---\n")
+                highlighted = syntax_highlight(content, _detect_lang(rel_path), get_caps())
+                print(f"\n--- [{alias}] {rel_path} ---")
+                print(highlighted)
+                print(f"--- end ---\n")
             except Exception as exc:
                 print(f"❌ {exc}")
             continue
@@ -2556,6 +2707,33 @@ def cmd_agent(args: argparse.Namespace) -> int:
                     tag_chambers_by_tier(rev)
                 else:
                     print(f"   (dry-run) {len(pruned)} would be pruned. Use /prune --apply to execute.")
+            continue
+
+        # --- @file references: inject file content into the prompt ---
+        if "@" in user_input:
+            user_input = resolve_at_files(user_input, workspace)
+
+        # --- Command palette: fuzzy filter slash commands ---
+        if user_input.startswith("/") and not user_input.split()[:1][0] in (
+            "/help", "/status", "/budget", "/clear", "/diff", "/swe", "/run", "/ls",
+            "/read", "/write", "/edit", "/repo", "/undo", "/discover", "/prune", "/build", "/quit", "/exit",
+        ):
+            # Show fuzzy suggestions.
+            _cmds = [
+                ("/help", "Show commands"), ("/status", "Chamber status"),
+                ("/budget", "Budget status"), ("/diff", "Git diff"), ("/swe", "Run SWE agent"),
+                ("/run", "Run shell cmd"), ("/ls", "List files"), ("/read", "Read file"),
+                ("/write", "Write file"), ("/edit", "Edit file"), ("/repo", "Manage repos"),
+                ("/undo", "Undo last change"), ("/discover", "Discover providers"),
+                ("/prune", "Prune dead models"), ("/quit", "Exit"),
+            ]
+            q = user_input[1:].strip()
+            suggestions = command_palette(_cmds, q)
+            if suggestions:
+                print(_c("Command palette:", "bright_cyan", "bold"))
+                for name, desc in suggestions[:8]:
+                    print(f"  {_c(name, 'bright_yellow')}  {_c(desc, 'gray')}")
+                print()
             continue
 
         # --- Natural language: use Revolver as the brain ---
