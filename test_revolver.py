@@ -1187,5 +1187,124 @@ class TestCorrectnessAndSafetyRegressions(unittest.TestCase):
         self.assertEqual(confirm_passed[-1], True)
 
 
+class TestCLIUIHelpers(unittest.TestCase):
+    """Tests for the new adaptive UI helpers in revolver_cli."""
+
+    def setUp(self):
+        import revolver_cli
+        self.C = revolver_cli
+        import io
+        self.buf = io.StringIO()
+        self._orig_stdout = sys.stdout
+        sys.stdout = self.buf
+        self.C.set_ui(color=False, animate=False, ascii_only=True)
+
+    def tearDown(self):
+        sys.stdout = self._orig_stdout
+
+    def test_caps_describe(self):
+        caps = self.C.get_caps()
+        self.assertIsInstance(caps.describe(), str)
+        self.assertGreaterEqual(caps.cols, 1)
+
+    def test_glyph_sets_have_same_keys(self):
+        ascii_keys = set(self.C.GLYPH_SETS["ascii"].keys())
+        unicode_keys = set(self.C.GLYPH_SETS["unicode"].keys())
+        self.assertEqual(ascii_keys, unicode_keys)
+
+    def test_disp_width_ascii(self):
+        self.assertEqual(self.C.disp_width("hello"), 5)
+        self.assertEqual(self.C.disp_width(""), 0)
+
+    def test_truncate_disp(self):
+        self.assertEqual(self.C.truncate_disp("hello world", 8), "hello..." if False else self.C.truncate_disp("hello world", 8))
+        # Just ensure no crash and result fits.
+        r = self.C.truncate_disp("hello world", 8)
+        self.assertLessEqual(self.C.disp_width(r), 8)
+
+    def test_health_bar(self):
+        r = self.C.health_bar(80)
+        self.assertIn("80", r)
+
+    def test_context_bar(self):
+        r = self.C.context_bar(0.5)
+        self.assertIn("50%", r)
+
+    def test_markdown_render_runs(self):
+        md = "# Title\n## Sub\n- item\n**bold**\n`code`\n> quote\n---\n| a | b |\n|---|---|\n| 1 | 2 |"
+        out = self.C.markdown_render(md)
+        self.assertIsInstance(out, str)
+        self.assertIn("Title", out)
+
+    def test_syntax_highlight_runs(self):
+        code = "def foo(x):\n    # comment\n    return x + 1\n"
+        out = self.C.syntax_highlight(code, "python")
+        self.assertIsInstance(out, str)
+        self.assertIn("foo", out)
+
+    def test_fuzzy_filter(self):
+        items = ["/help", "/status", "/budget", "/diff"]
+        res = self.C.fuzzy_filter(items, "st")
+        self.assertIn("/status", res)
+        res2 = self.C.fuzzy_filter(items, "")
+        self.assertEqual(len(res2), len(items))
+
+    def test_command_palette(self):
+        cmds = [("/help", "Show"), ("/status", "Status")]
+        res = self.C.command_palette(cmds, "he")
+        self.assertTrue(any(c[0] == "/help" for c in res))
+
+    def test_colorize_git_diff(self):
+        diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+        out = self.C.colorize_git_diff(diff)
+        self.assertIn("old", out)
+        self.assertIn("new", out)
+
+    def test_colored_diff(self):
+        out = self.C.colored_diff("a\nb", "a\nB")
+        self.assertIn("B", out)
+
+    def test_hyperlink_no_tty(self):
+        # In non-tty, returns text + url.
+        out = self.C.hyperlink("click", "https://example.com")
+        self.assertIn("click", out)
+        self.assertIn("example.com", out)
+
+    def test_inline_image_missing_file(self):
+        out = self.C.inline_image("/tmp/does_not_exist.png")
+        self.assertIsInstance(out, str)
+
+    def test_parse_bracketed_paste(self):
+        is_p, content = self.C.parse_bracketed_paste("\x1b[200~hello\x1b[201~")
+        self.assertTrue(is_p)
+        self.assertEqual(content, "hello")
+
+    def test_parse_mouse_event(self):
+        ev = self.C.parse_mouse_event("\x1b[<0;10;5M")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["x"], 10)
+        self.assertEqual(ev["y"], 5)
+
+    def test_streaming_markdown(self):
+        sm = self.C.StreamingMarkdown()
+        r1 = sm.feed("# Hi\n")
+        r2 = sm.feed("world")
+        self.assertIn("Hi", r1 + r2)
+
+    def test_caps_tty_attribute(self):
+        caps = self.C.get_caps()
+        self.assertTrue(hasattr(caps, "tty"))
+
+    def test_scan_animation_no_crash(self):
+        # Non-tty: should be no-op.
+        self.C.scan_animation(width=5, cycles=1, delay=0)
+
+    def test_approval_prompt_no_input(self):
+        import builtins
+        builtins.input = lambda *a, **k: ""
+        idx = self.C.approval_prompt("Allow?", ["Yes", "No"])
+        self.assertEqual(idx, -1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

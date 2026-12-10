@@ -282,6 +282,13 @@ Inside `revolver agent`, interact with the built-in command palette:
 - `/swe <task>` — Launch an autonomous SWE agent loop on a task
 - `/undo` — Revert the last file change using workspace snapshots
 - `/read`, `/write`, `/edit`, `/ls`, `/run` — Safe workspace tools
+- `/image <path>` — Display an inline image (Kitty/iTerm2)
+- `/hyperlink <url> <text>` — Print an OSC 8 hyperlink
+- `@path` — Inject file content into the prompt
+- `/<partial>` — Fuzzy command palette
+
+New top-level commands: `revolver dashboard`, `revolver tui`.
+New flags: `--no-color`, `--no-animate`, `--plain`, `--ascii`, `--screen-reader`, `--no-stdin`.
 
 ---
 

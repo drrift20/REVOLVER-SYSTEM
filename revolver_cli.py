@@ -314,18 +314,6 @@ def confirm_action(prompt: str, default: bool = False) -> bool:
     return answer in ("y", "yes")
 
 
-def print_panel(title: str, body: str) -> None:
-    """Print a simple bordered panel (cross-platform, no external deps)."""
-    lines = body.splitlines()
-    width = max(len(title), max((len(l) for l in lines), default=0)) + 4
-    print("+" + "-" * width + "+")
-    print(f"| {title:<{width - 2}} |")
-    print("+" + "-" * width + "+")
-    for line in lines:
-        print(f"| {line:<{width - 2}} |")
-    print("+" + "-" * width + "+")
-
-
 # ---------------------------------------------------------------------------
 # Adaptive capability detection (color depth, Unicode, size, motion, glyphs)
 # ---------------------------------------------------------------------------
@@ -790,13 +778,37 @@ def _strip_ansi(text: str) -> str:
 
 
 def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
-    """Lightweight Markdown -> ANSI renderer (headings, code, bold, lists)."""
+    """Lightweight Markdown -> ANSI renderer (headings, code, bold, lists, links, tables, hr)."""
     if caps is None:
         caps = get_caps()
     out: List[str] = []
     in_code = False
+    table_rows: List[List[str]] = []
+    def flush_table() -> None:
+        nonlocal table_rows
+        if not table_rows:
+            return
+        widths = [max(len(c) for c in col) for col in zip(*table_rows)] if table_rows else []
+        for ri, row in enumerate(table_rows):
+            cells = [c.ljust(w) for c, w in zip(row, widths)]
+            line = " │ ".join(cells)
+            if ri == 0:
+                out.append(_c(line, "bright_cyan", "bold"))
+                out.append(_c("─" * (sum(widths) + 3 * (len(widths) - 1)), "gray"))
+            else:
+                out.append(line)
+        table_rows = []
     for line in text.splitlines():
         stripped = line.strip()
+        # Table row.
+        if "|" in stripped and stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if all(set(c) <= set("-: ") for c in cells):
+                continue  # separator row
+            table_rows.append(cells)
+            continue
+        else:
+            flush_table()
         if stripped.startswith("```"):
             in_code = not in_code
             if in_code:
@@ -807,22 +819,43 @@ def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
         if in_code:
             out.append(_c("│ " + line, "bright_green"))
             continue
+        if stripped in ("---", "***", "___"):
+            out.append(_c("─" * min(caps.cols - 2, 40), "gray"))
+            continue
         if stripped.startswith("# "):
-            out.append(gradient_text(stripped[2:], (0, 200, 255), (180, 120, 255), caps, enabled=(caps.color_depth > 0)) + _c("", "reset"))
+            out.append(gradient_text(stripped[2:], (0, 200, 255), (180, 120, 255), caps, enabled=(caps.color_depth > 0)))
             out.append(_c("─" * min(len(stripped) - 2, caps.cols - 2), "gray"))
             continue
         if stripped.startswith("## "):
             out.append(_c(stripped[3:], "bright_cyan", "bold"))
             continue
-        if stripped.startswith("- ") or stripped.startswith("* "):
-            out.append(_c("  • ", "bright_cyan") + stripped[2:])
+        if stripped.startswith("### "):
+            out.append(_c(stripped[4:], "cyan", "bold"))
+            continue
+        # Nested lists.
+        m = re.match(r"^(\s*)[-*+]\s+(.*)", line)
+        if m:
+            indent = len(m.group(1))
+            out.append(" " * indent + _c("• ", "bright_cyan") + m.group(2))
+            continue
+        m = re.match(r"^(\s*)\d+\.\s+(.*)", line)
+        if m:
+            indent = len(m.group(1))
+            out.append(" " * indent + _c(m.group(0).strip().split(".")[0] + ". ", "bright_cyan") + m.group(2))
             continue
         if stripped.startswith("> "):
             out.append(_c("  │ ", "gray") + _c(stripped[2:], "italic"))
             continue
-        # Bold **text**
+        # Links [text](url).
+        line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
+                      lambda m: _c(m.group(1), "bright_blue", "underline") + _c(f" ({m.group(2)})", "gray"), line)
+        # Bold **text** and italic *text*.
         line = re.sub(r"\*\*(.+?)\*\*", lambda m: _c(m.group(1), "bold"), line)
+        line = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", lambda m: _c(m.group(1), "italic"), line)
+        # Inline code `code`.
+        line = re.sub(r"`([^`]+)`", lambda m: _c(m.group(1), "bright_green"), line)
         out.append(line)
+    flush_table()
     return "\n".join(out)
 
 
@@ -1318,7 +1351,7 @@ def disable_mouse(stream: Any = None) -> None:
 def parse_mouse_event(data: str) -> Optional[Dict[str, Any]]:
     """Parse an SGR mouse event: ESC[<btn;x;yM or m. Returns dict or None."""
     import re as _re
-    m = _re.search(r"\033\[< (\d+);(\d+);(\d+)([Mm])", data.replace(" ", ""))
+    m = _re.search(r"\033\[<(\d+);(\d+);(\d+)([Mm])", data.replace(" ", ""))
     if not m:
         return None
     btn = int(m.group(1))
