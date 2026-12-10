@@ -20,7 +20,12 @@ from environment variables or ~/.revolver/config.json, and never hardcodes keys.
 """
 
 import argparse
+import curses
 import json
+import locale
+import signal
+import shutil
+import unicodedata
 import os
 import re
 import shutil
@@ -322,6 +327,326 @@ def print_panel(title: str, body: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Adaptive capability detection (color depth, Unicode, size, motion, glyphs)
+# ---------------------------------------------------------------------------
+
+# Color depth tiers (bits), mirroring node's getColorDepth.
+COL_NONE, COL_16, COL_256, COL_TRUE = 0, 4, 8, 24
+
+# Glyph sets: same shape across tiers so layout never shifts when degrading.
+GLYPH_SETS: Dict[str, Dict[str, str]] = {
+    "ascii": {
+        "hline": "-", "vline": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+",
+        "ml": "+", "mr": "+",
+        "bar": "#", "spark": "._-=", "ok": "ok", "fail": "x", "spin": "|/-\\",
+        "dot": "*", "arrow": "->", "ellipsis": "...",
+    },
+    "unicode": {
+        "hline": "─", "vline": "│", "tl": "╭", "tr": "╮", "bl": "╰", "br": "╯",
+        "ml": "├", "mr": "┤",
+        "bar": "█", "spark": "▁▂▃▄▅▆▇█", "ok": "✔", "fail": "✘", "spin": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
+        "dot": "●", "arrow": "→", "ellipsis": "…",
+    },
+}
+
+
+def _env_val(name: str) -> Optional[str]:
+    v = os.environ.get(name)
+    return v if v else None
+
+
+def is_dumb_terminal() -> bool:
+    t = (_env_val("TERM") or "").strip().lower()
+    return t in ("dumb", "unknown", "")
+
+
+def enable_windows_vt(fd: int = 1) -> bool:
+    """Try to enable ANSI processing on legacy Windows consoles."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.GetStdHandle(-10 if fd == 0 else -11)
+        mode = ctypes.c_uint32()
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+            return False
+        ENABLE_VT = 0x0004
+        return bool(k32.SetConsoleMode(h, mode.value | ENABLE_VT))
+    except Exception:
+        return False
+
+
+def terminfo_colors(fd: int) -> Optional[int]:
+    try:
+        curses.setupterm(fd=fd)
+    except (curses.error, OSError, ValueError):
+        return None
+    n = curses.tigetnum("colors")
+    return n if (n and n > 0) else None
+
+
+def detect_color_depth(stream: Any, color_flag: str = "auto") -> int:
+    """Resolve color depth: user intent > env > heuristics."""
+    if color_flag == "never":
+        return COL_NONE
+    forced = color_flag == "always" or bool(_env_val("FORCE_COLOR")) or bool(_env_val("CLICOLOR_FORCE"))
+    if forced:
+        v = (_env_val("FORCE_COLOR") or "").lower()
+        return {"0": COL_NONE, "1": COL_16, "2": COL_256, "3": COL_TRUE}.get(v, COL_TRUE)
+    # NO_COLOR: present AND non-empty suppresses added color only.
+    if _env_val("NO_COLOR") is not None:
+        return COL_NONE
+    if is_dumb_terminal() and not _env_val("COLORTERM"):
+        return COL_NONE
+    try:
+        if not stream.isatty():
+            return COL_NONE
+    except Exception:
+        return COL_NONE
+    if os.name == "nt" and not enable_windows_vt(stream.fileno()):
+        return COL_NONE
+    ct = (_env_val("COLORTERM") or "").lower()
+    term = (_env_val("TERM") or "").lower()
+    if ct in ("truecolor", "24bit", "16m"):
+        return COL_TRUE
+    if term.endswith(("-direct", "-truecolor")) or term in ("xterm-kitty", "wezterm", "alacritty", "foot"):
+        return COL_TRUE
+    try:
+        n = terminfo_colors(stream.fileno())
+    except (ValueError, Exception):
+        n = None
+    if n is None:
+        n = 256 if "256color" in term else (16 if term else 0)
+    if n >= 256:
+        # Only claim truecolor if terminfo advertises RGB (rare).
+        try:
+            curses.setupterm(fd=stream.fileno())
+            if curses.tigetflag("RGB") == 1:
+                return COL_TRUE
+        except Exception:
+            pass
+        return COL_256
+    return COL_16 if n >= 8 else COL_NONE
+
+
+def unicode_ok(stream: Any) -> bool:
+    if os.name == "nt":
+        return True
+    enc = (getattr(stream, "encoding", None) or locale.getpreferredencoding(False) or "").lower()
+    norm = enc.replace("-", "").replace("_", "")
+    return norm in ("utf8", "utf8mb4", "utf16", "utf32")
+
+
+def cell_width(ch: str) -> int:
+    """Approximate display width (stdlib has no wcwidth)."""
+    if unicodedata.combining(ch) or ch in "\u200b\u200d\ufe0f":
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    cp = ord(ch)
+    if 0x1F300 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF:
+        return 2
+    return 1
+
+
+def disp_width(s: str) -> int:
+    # Strip ANSI escapes first.
+    plain = re.sub(r"\033\[[0-9;]*m", "", s)
+    return sum(cell_width(c) for c in plain)
+
+
+def truncate_disp(s: str, limit: int, ellipsis: str = "…") -> str:
+    plain = re.sub(r"\033\[[0-9;]*m", "", s)
+    if disp_width(plain) <= limit:
+        return s
+    # Work on plain text, then return truncated plain (color lost, acceptable for truncation).
+    out: List[str] = []
+    w = 0
+    budget = max(0, limit - cell_width(ellipsis))
+    for ch in plain:
+        cw = cell_width(ch)
+        if w + cw > budget:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + ellipsis
+
+
+def term_size(fd: int = 1, fallback: Tuple[int, int] = (80, 24)) -> Tuple[int, int]:
+    try:
+        size = os.get_terminal_size(fd)
+        cols, rows = size.columns, size.lines
+    except (OSError, ValueError):
+        size = shutil.get_terminal_size(fallback)
+        cols, rows = size.columns, size.lines
+    return (cols or fallback[0], rows or fallback[1])
+
+
+def motion_allowed(flag: Optional[bool] = None) -> bool:
+    if flag is not None:
+        return bool(flag)
+    if _env_val("NO_ANIMATION") or _env_val("REDUCE_MOTION"):
+        return False
+    if _env_val("CI") or _env_val("CONTINUOUS_INTEGRATION"):
+        return False
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def screen_reader_mode() -> bool:
+    return bool(_env_val("INK_SCREEN_READER") or _env_val("SCREEN_READER") or _env_val("ACCESSIBILITY"))
+
+
+class Caps:
+    """Detected terminal capabilities."""
+    def __init__(self, stream: Any = None, color_flag: str = "auto",
+                 ascii_only: bool = False, nerd_font: bool = False,
+                 motion_flag: Optional[bool] = None):
+        self.stream = stream if stream is not None else sys.stdout
+        self.color_depth = detect_color_depth(self.stream, color_flag)
+        self.unicode = unicode_ok(self.stream)
+        if ascii_only or not self.unicode:
+            self.glyph_tier = "ascii"
+        elif nerd_font:
+            self.glyph_tier = "nerdfont"
+        else:
+            self.glyph_tier = "unicode"
+        self.glyphs = GLYPH_SETS[self.glyph_tier]
+        try:
+            self.cols, self.rows = term_size(self.stream.fileno())
+        except Exception:
+            self.cols, self.rows = term_size()
+        self.motion = motion_allowed(motion_flag) and (self.color_depth > 0 or True)
+        # Motion requires a TTY.
+        try:
+            self.motion = self.motion and bool(self.stream.isatty())
+        except Exception:
+            self.motion = False
+        self.screen_reader = screen_reader_mode()
+        if self.screen_reader:
+            self.motion = False
+            self.glyph_tier = "ascii"
+            self.glyphs = GLYPH_SETS["ascii"]
+
+    def describe(self) -> str:
+        return (f"color={self.color_depth}bit unicode={self.unicode} glyphs={self.glyph_tier} "
+                f"size={self.cols}x{self.rows} motion={self.motion} sr={self.screen_reader}")
+
+
+# Color quantization: RGB -> 256 (6x6x6 cube) or 16.
+_CUBE = [0, 95, 135, 175, 215, 255]
+_ANSI16 = [
+    (0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0),
+    (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
+    (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+    (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+]
+
+
+def _nearest_rgb(rgb: Tuple[int, int, int], palette: List[Tuple[int, int, int]]) -> int:
+    r, g, b = rgb
+    best = 0
+    best_d = 10 ** 9
+    for i, (pr, pg, pb) in enumerate(palette):
+        d = (pr - r) ** 2 + (pg - g) ** 2 + (pb - b) ** 2
+        if d < best_d:
+            best_d = d
+            best = i
+    return best
+
+
+def _rgb_to_256(rgb: Tuple[int, int, int]) -> int:
+    r, g, b = rgb
+    def q(v: int) -> int:
+        return min(range(6), key=lambda i: abs(_CUBE[i] - v))
+    cube_idx = 16 + 36 * q(r) + 6 * q(g) + q(b)
+    gray_avg = (r + g + b) // 3
+    gray_idx = min(range(24), key=lambda i: abs(8 + 10 * i - gray_avg))
+    gray_code = 232 + gray_idx
+    # Compare error.
+    cr, cg, cb = _CUBE[q(r)], _CUBE[q(g)], _CUBE[q(b)]
+    cube_err = (cr - r) ** 2 + (cg - g) ** 2 + (cb - b) ** 2
+    gr = 8 + 10 * gray_idx
+    gray_err = 3 * (gr - gray_avg) ** 2
+    return cube_idx if cube_err <= gray_err else gray_code
+
+
+def colorize_rgb(rgb: Tuple[int, int, int], caps: Caps, bg: bool = False) -> str:
+    """Emit SGR for an RGB color, quantized to the terminal's depth."""
+    if caps.color_depth <= COL_NONE:
+        return ""
+    r, g, b = rgb
+    if caps.color_depth >= COL_TRUE:
+        code = 48 if bg else 38
+        return f"\033[{code};2;{r};{g};{b}m"
+    if caps.color_depth >= COL_256:
+        code = 48 if bg else 38
+        return f"\033[{code};5;{_rgb_to_256((r, g, b))}m"
+    # 16-color fallback.
+    idx = _nearest_rgb((r, g, b), _ANSI16)
+    if idx < 8:
+        base = 40 if bg else 30
+        return f"\033[{base + idx}m"
+    base = 100 if bg else 90
+    return f"\033[{base + (idx - 8)}m"
+
+
+def gradient_text(text: str, start: Tuple[int, int, int], end: Tuple[int, int, int],
+                 caps: Caps, enabled: bool = True) -> str:
+    """Render a 1-D gradient across text, quantized to caps."""
+    if not enabled or caps.color_depth <= COL_NONE or len(text) < 2:
+        return text
+    out: List[str] = []
+    n = len(text) - 1
+    for i, ch in enumerate(text):
+        t = i / n
+        r = round(start[0] + (end[0] - start[0]) * t)
+        g = round(start[1] + (end[1] - start[1]) * t)
+        b = round(start[2] + (end[2] - start[2]) * t)
+        out.append(colorize_rgb((r, g, b), caps) + ch)
+    return "".join(out) + "\033[0m"
+
+
+def sgr_for(name: str, caps: Caps) -> str:
+    """Named color from THEME-like palette, quantized."""
+    palette = {
+        "accent": (0, 200, 255),
+        "success": (80, 220, 120),
+        "warning": (255, 200, 60),
+        "error": (255, 90, 90),
+        "muted": (120, 120, 120),
+        "info": (100, 180, 255),
+    }
+    rgb = palette.get(name, (200, 200, 200))
+    return colorize_rgb(rgb, caps)
+
+
+def harden_streams() -> None:
+    """Never crash on encoding errors in pipes."""
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, Exception):
+            pass
+
+
+def sync_output_begin() -> str:
+    """DEC 2026 begin synchronized update (probe not done; safe to emit)."""
+    return "\033[?2026h"
+
+
+def sync_output_end() -> str:
+    return "\033[?2026l"
+
+
+def with_synced_frame(body: str) -> str:
+    return sync_output_begin() + body + sync_output_end()
+
+
+# ---------------------------------------------------------------------------
 # UI / Animation helpers (ANSI colors, spinners, progress bars, banners)
 # ---------------------------------------------------------------------------
 
@@ -331,6 +656,37 @@ import threading as _ui_threading
 # Global UI toggles (updated by main() from CLI flags).
 UI_COLOR: bool = True
 UI_ANIMATE: bool = True
+_CAPS: Optional[Caps] = None
+
+
+def get_caps() -> Caps:
+    global _CAPS
+    if _CAPS is None:
+        try:
+            _CAPS = Caps(sys.stdout, color_flag="always" if UI_COLOR else "never",
+                         motion_flag=UI_ANIMATE)
+        except Exception:
+            _CAPS = Caps()
+    return _CAPS
+
+
+def set_ui(color: Optional[bool] = None, animate: Optional[bool] = None,
+          ascii_only: bool = False, screen_reader: bool = False) -> None:
+    """Update global UI toggles and rebuild caps."""
+    global UI_COLOR, UI_ANIMATE, _CAPS
+    if color is not None:
+        UI_COLOR = bool(color)
+    if animate is not None:
+        UI_ANIMATE = bool(animate)
+    if screen_reader:
+        os.environ["SCREEN_READER"] = "1"
+    # Rebuild caps.
+    try:
+        cf = "always" if UI_COLOR else "never"
+        _CAPS = Caps(sys.stdout, color_flag=cf, ascii_only=ascii_only,
+                     motion_flag=UI_ANIMATE)
+    except Exception:
+        _CAPS = None
 
 
 def _env_truthy(name: str) -> bool:
@@ -396,15 +752,6 @@ def _c(text: str, *names: str) -> str:
     return _Ansi.style(text, *names)
 
 
-def set_ui(color: Optional[bool] = None, animate: Optional[bool] = None) -> None:
-    """Update global UI toggles."""
-    global UI_COLOR, UI_ANIMATE
-    if color is not None:
-        UI_COLOR = bool(color)
-    if animate is not None:
-        UI_ANIMATE = bool(animate)
-
-
 # Box-drawing helpers.
 BOX_TL = "╭"
 BOX_TR = "╮"
@@ -417,21 +764,99 @@ BOX_MR = "┤"
 
 
 def print_panel(title: str, body: str, color: str = "cyan") -> None:
-    """Print a bordered panel with a colored title (cross-platform)."""
+    """Print a bordered panel with a colored title, width-aware and glyph-adaptive."""
+    caps = get_caps()
+    g = caps.glyphs
     lines = body.splitlines() if body else [""]
-    width = max(len(title), max((len(_strip_ansi(l)) for l in lines), default=0)) + 4
-    border = _c(BOX_TL + BOX_H * width + BOX_TR, color, "bold")
-    print(border)
-    print(f"{_c(BOX_V, color)} {_c(title, color, 'bold'):<{width - 2 + (len(title) - len(_strip_ansi(title)))}} {_c(BOX_V, color)}")
-    print(_c(BOX_ML + BOX_H * width + BOX_MR, color))
+    title_w = disp_width(title)
+    body_w = max((disp_width(_strip_ansi(l)) for l in lines), default=0)
+    width = max(title_w, body_w) + 4
+    # Clamp to terminal width.
+    if width > caps.cols - 2:
+        width = max(10, caps.cols - 2)
+    top = _c(g["tl"] + g["hline"] * width + g["tr"], color, "bold")
+    print(top)
+    title_pad = width - 2 - title_w
+    print(f"{_c(g['vline'], color)} {_c(title, color, 'bold')}{' ' * max(0, title_pad)} {_c(g['vline'], color)}")
+    print(_c(g["ml"] + g["hline"] * width + g["mr"], color))
     for line in lines:
-        pad = width - 2 - len(_strip_ansi(line))
-        print(f"{_c(BOX_V, color)} {line}{' ' * max(0, pad)} {_c(BOX_V, color)}")
-    print(_c(BOX_BL + BOX_H * width + BOX_BR, color))
+        lw = disp_width(_strip_ansi(line))
+        pad = width - 2 - lw
+        print(f"{_c(g['vline'], color)} {line}{' ' * max(0, pad)} {_c(g['vline'], color)}")
+    print(_c(g["bl"] + g["hline"] * width + g["br"], color, "bold"))
 
 
 def _strip_ansi(text: str) -> str:
     return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
+    """Lightweight Markdown -> ANSI renderer (headings, code, bold, lists)."""
+    if caps is None:
+        caps = get_caps()
+    out: List[str] = []
+    in_code = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            if in_code:
+                out.append(_c("┌─ code " + "─" * max(0, (caps.cols or 80) - 10), "gray"))
+            else:
+                out.append(_c("└" + "─" * max(0, (caps.cols or 80) - 3), "gray"))
+            continue
+        if in_code:
+            out.append(_c("│ " + line, "bright_green"))
+            continue
+        if stripped.startswith("# "):
+            out.append(gradient_text(stripped[2:], (0, 200, 255), (180, 120, 255), caps, enabled=(caps.color_depth > 0)) + _c("", "reset"))
+            out.append(_c("─" * min(len(stripped) - 2, caps.cols - 2), "gray"))
+            continue
+        if stripped.startswith("## "):
+            out.append(_c(stripped[3:], "bright_cyan", "bold"))
+            continue
+        if stripped.startswith("- ") or stripped.startswith("* "):
+            out.append(_c("  • ", "bright_cyan") + stripped[2:])
+            continue
+        if stripped.startswith("> "):
+            out.append(_c("  │ ", "gray") + _c(stripped[2:], "italic"))
+            continue
+        # Bold **text**
+        line = re.sub(r"\*\*(.+?)\*\*", lambda m: _c(m.group(1), "bold"), line)
+        out.append(line)
+    return "\n".join(out)
+
+
+def colored_diff(old: str, new: str, caps: Optional[Caps] = None) -> str:
+    """Render a simple line-based diff with colored +/- and background."""
+    if caps is None:
+        caps = get_caps()
+    old_lines = old.splitlines()
+    new_lines = new.splitlines()
+    out: List[str] = []
+    # Simple LCS-ish: show removed then added per changed block (basic).
+    import difflib
+    sm = difflib.SequenceMatcher(a=old_lines, b=new_lines)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for l in old_lines[i1:i2]:
+                out.append(_c("  " + l, "gray"))
+        elif tag == "delete":
+            for l in old_lines[i1:i2]:
+                bg = colorize_rgb((60, 20, 20), caps, bg=True) if caps.color_depth > 0 else ""
+                out.append(bg + _c("- " + l, "bright_red") + "\033[0m")
+        elif tag == "insert":
+            for l in new_lines[j1:j2]:
+                bg = colorize_rgb((20, 50, 20), caps, bg=True) if caps.color_depth > 0 else ""
+                out.append(bg + _c("+ " + l, "bright_green") + "\033[0m")
+        elif tag == "replace":
+            for l in old_lines[i1:i2]:
+                bg = colorize_rgb((60, 20, 20), caps, bg=True) if caps.color_depth > 0 else ""
+                out.append(bg + _c("- " + l, "bright_red") + "\033[0m")
+            for l in new_lines[j1:j2]:
+                bg = colorize_rgb((20, 50, 20), caps, bg=True) if caps.color_depth > 0 else ""
+                out.append(bg + _c("+ " + l, "bright_green") + "\033[0m")
+    return "\n".join(out)
 
 
 def print_banner(info: Optional[Dict[str, Any]] = None) -> None:
@@ -447,7 +872,8 @@ def print_banner(info: Optional[Dict[str, Any]] = None) -> None:
     colors = ["bright_cyan", "cyan", "bright_blue", "blue", "magenta", "bright_magenta"]
     for i, line in enumerate(art):
         print(_c(line, colors[i % len(colors)], "bold"))
-    print(_c("  ⚡ Self-Healing • Hedged Racing • Multi-Repo SWE Agent ⚡", "bright_yellow", "bold"))
+    caps = get_caps()
+    print(gradient_text("  ⚡ Self-Healing • Hedged Racing • Multi-Repo SWE Agent ⚡", (0, 200, 255), (255, 120, 200), caps, enabled=(caps.color_depth > 0)))
     if info:
         for key, val in info.items():
             print(_c(f"  {key}: ", "gray") + _c(str(val), "bright_cyan"))
@@ -683,11 +1109,19 @@ def cmd_ask(args: argparse.Namespace) -> int:
     """revolver ask — send a prompt directly to Revolver (supports pipes & streaming)."""
     prompt = getattr(args, "prompt", None)
     piped_data = ""
-    if not sys.stdin.isatty():
+    no_stdin = getattr(args, "no_stdin", False)
+    if not no_stdin and not sys.stdin.isatty():
+        # Safe stdin read: don't hang on idle pipes (opencode/codex bug).
         try:
-            piped_data = sys.stdin.read().strip()
+            import select as _sel
+            ready, _, _ = _sel.select([sys.stdin], [], [], 0.1)
+            if ready:
+                piped_data = sys.stdin.read().strip()
         except Exception:
-            piped_data = ""
+            try:
+                piped_data = sys.stdin.read().strip()
+            except Exception:
+                piped_data = ""
 
     if not prompt and not piped_data:
         print('❌ No prompt provided. Usage: revolver ask "your prompt" or pipe via stdin.', file=sys.stderr)
@@ -2407,6 +2841,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-color", action="store_true", help="Disable colored output")
     parser.add_argument("--no-animate", action="store_true", help="Disable animations")
+    parser.add_argument("--plain", action="store_true", help="Plain text only (no borders/glyphs)")
+    parser.add_argument("--ascii", action="store_true", help="Force ASCII glyphs")
+    parser.add_argument("--screen-reader", action="store_true", help="Accessibility mode: linear text, no animation")
     sub = parser.add_subparsers(dest="command", help="Available commands")
 
     # --- ask ---
@@ -2416,6 +2853,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--system", default=None, help="Custom system prompt")
     p_ask.add_argument("--race-mode", choices=["hedged", "concurrent"], default="hedged", help="Race mode")
     p_ask.add_argument("--tier", choices=["sprint", "heavy"], default=None, help="Filter chambers to sprint or heavy tier")
+    p_ask.add_argument("--no-stdin", action="store_true", help="Do not read from stdin")
     p_ask.set_defaults(func=cmd_ask)
 
     # --- status ---
@@ -2492,8 +2930,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    set_ui(color=not getattr(args, "no_color", False), animate=not getattr(args, "no_animate", False))
-    # If --no-color given, also disable animation.
+    harden_streams()
+    plain = getattr(args, "plain", False)
+    ascii_only = getattr(args, "ascii", False) or plain
+    sr = getattr(args, "screen_reader", False)
+    set_ui(color=not getattr(args, "no_color", False) and not plain,
+           animate=not getattr(args, "no_animate", False) and not plain and not sr,
+           ascii_only=ascii_only,
+           screen_reader=sr)
     if getattr(args, "no_color", False):
         set_ui(animate=False)
 
