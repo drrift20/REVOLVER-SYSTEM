@@ -48,7 +48,7 @@ Homepage = "https://github.com/drrift20/REVOLVER-SYSTEM"
 Repository = "https://github.com/drrift20/REVOLVER-SYSTEM"
 
 [tool.setuptools]
-py-modules = ["revolver", "revolver_cli", "revolver_system"]
+py-modules = ["revolver", "revolver_cli", "revolver_ui", "revolver_tui", "revolver_system"]
 
 [tool.setuptools.dynamic]
 version = {attr = "revolver.__version__"}
