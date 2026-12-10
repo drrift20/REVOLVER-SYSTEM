@@ -286,9 +286,10 @@ Inside `revolver agent`, interact with the built-in command palette:
 - `/hyperlink <url> <text>` — Print an OSC 8 hyperlink
 - `@path` — Inject file content into the prompt
 - `/<partial>` — Fuzzy command palette
+- `/session list|save|load|new` — Manage chat sessions
 
-New top-level commands: `revolver dashboard`, `revolver tui`.
-New flags: `--no-color`, `--no-animate`, `--plain`, `--ascii`, `--screen-reader`, `--no-stdin`.
+New top-level commands: `revolver dashboard`, `revolver tui`, `revolver theme`, `revolver keybindings`.
+New flags: `--no-color`, `--no-animate`, `--plain`, `--ascii`, `--screen-reader`, `--no-stdin`, `agent --tui`.
 
 ---
 

@@ -23,7 +23,7 @@ class TUIRenderer:
         self.rows, self.cols = self.caps.rows, self.caps.cols
         self.prev_lines: List[str] = []
         self.alt_active = False
-        self._old_termios = None
+        self._old_termios: Optional[Any] = None
         self._setup_signals()
 
     # ---- screen lifecycle ----

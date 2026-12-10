@@ -121,7 +121,7 @@ def enable_windows_vt(fd: int = 1) -> bool:
         return True
     try:
         import ctypes
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         h = k32.GetStdHandle(-10 if fd == 0 else -11)
         mode = ctypes.c_uint32()
         if not k32.GetConsoleMode(h, ctypes.byref(mode)):
@@ -382,7 +382,7 @@ def harden_streams() -> None:
     """Never crash on encoding errors in pipes."""
     for s in (sys.stdout, sys.stderr):
         try:
-            s.reconfigure(errors="backslashreplace")
+            s.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]
         except (AttributeError, ValueError, Exception):
             pass
 
@@ -410,6 +410,70 @@ import threading as _ui_threading
 # Global UI toggles (updated by main() from CLI flags).
 UI_COLOR: bool = True
 UI_ANIMATE: bool = True
+_THEME: Dict[str, Any] = {}
+
+
+def load_theme() -> Dict[str, Any]:
+    """Load optional ~/.revolver/theme.json and apply color overrides."""
+    global _THEME
+    try:
+        path = Path.home() / ".revolver" / "theme.json"
+        if path.exists():
+            _THEME = json.loads(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        _THEME = {}
+    return _THEME
+
+
+def theme_color(name: str) -> str:
+    v = _THEME.get(name)
+    return v if isinstance(v, str) else name
+
+
+def save_default_theme() -> Path:
+    path = Path.home() / ".revolver" / "theme.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        import json as _j
+        path.write_text(_j.dumps({
+            "bright_cyan": "bright_cyan",
+            "bright_yellow": "bright_yellow",
+            "bright_green": "bright_green",
+            "bright_red": "bright_red",
+            "gray": "gray",
+        }, indent=2), encoding="utf-8")
+    return path
+
+
+_KEYBINDINGS: Dict[str, str] = {}
+
+
+def load_keybindings() -> Dict[str, str]:
+    global _KEYBINDINGS
+    try:
+        path = Path.home() / ".revolver" / "keybindings.json"
+        if path.exists():
+            _KEYBINDINGS = json.loads(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        _KEYBINDINGS = {}
+    return _KEYBINDINGS
+
+
+def get_keybinding(action: str, default: str = "") -> str:
+    return _KEYBINDINGS.get(action, default)
+
+
+def save_default_keybindings() -> Path:
+    path = Path.home() / ".revolver" / "keybindings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        import json as _j
+        path.write_text(_j.dumps({
+            "quit": "q",
+            "resize": "r",
+            "help": "?",
+        }, indent=2), encoding="utf-8")
+    return path
 _CAPS: Optional[Caps] = None
 
 
@@ -503,7 +567,7 @@ class _Ansi:
 
 
 def _c(text: str, *names: str) -> str:
-    return _Ansi.style(text, *names)
+    return _Ansi.style(text, *(theme_color(n) for n in names))
 
 
 # Box-drawing helpers.
@@ -550,7 +614,17 @@ def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
         caps = get_caps()
     out: List[str] = []
     in_code = False
+    code_lang = ""
+    code_buf: List[str] = []
     table_rows: List[List[str]] = []
+    def flush_code() -> None:
+        nonlocal code_buf, code_lang
+        if not code_buf:
+            return
+        highlighted = syntax_highlight("\n".join(code_buf), code_lang or "generic")
+        for hl in highlighted.splitlines():
+            out.append(_c("│ ", "gray") + hl)
+        code_buf = []
     def flush_table() -> None:
         nonlocal table_rows
         if not table_rows:
@@ -577,14 +651,20 @@ def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
         else:
             flush_table()
         if stripped.startswith("```"):
-            in_code = not in_code
             if in_code:
-                out.append(_c("┌─ code " + "─" * max(0, (caps.cols or 80) - 10), "gray"))
-            else:
+                # Closing fence: flush buffered code with highlighting.
+                flush_code()
                 out.append(_c("└" + "─" * max(0, (caps.cols or 80) - 3), "gray"))
+                in_code = False
+                code_lang = ""
+            else:
+                # Opening fence: capture language.
+                code_lang = stripped[3:].strip().split()[0] if len(stripped) > 3 else ""
+                out.append(_c("┌─ code " + (code_lang or "") + " " + "─" * max(0, (caps.cols or 80) - 12 - len(code_lang)), "gray"))
+                in_code = True
             continue
         if in_code:
-            out.append(_c("│ " + line, "bright_green"))
+            code_buf.append(line)
             continue
         if stripped in ("---", "***", "___"):
             out.append(_c("─" * min(caps.cols - 2, 40), "gray"))
@@ -623,6 +703,7 @@ def markdown_render(text: str, caps: Optional[Caps] = None) -> str:
         line = re.sub(r"`([^`]+)`", lambda m: _c(m.group(1), "bright_green"), line)
         out.append(line)
     flush_table()
+    flush_code()
     return "\n".join(out)
 
 
@@ -685,7 +766,7 @@ def syntax_highlight(code: str, lang: str = "generic", caps: Optional[Caps] = No
         # Highlight keywords.
         for kw in keywords:
             result = re.sub(r'\b' + re.escape(kw) + r'\b',
-                            lambda m, k=kw: colorize_rgb((120, 180, 255), caps) + m.group(0) + "\033[0m",
+                            lambda m, k=kw: colorize_rgb((120, 180, 255), caps) + m.group(0) + "\033[0m",  # type: ignore[misc]
                             result)
         if comment_part:
             result += colorize_rgb((100, 100, 100), caps) + comment_part + "\033[0m"
@@ -945,18 +1026,101 @@ class StreamingMarkdown:
 
 _HAS_TREE_SITTER = False
 try:
-    import tree_sitter as _ts  # type: ignore
+    import tree_sitter as _ts
     _HAS_TREE_SITTER = True
 except Exception:
     _HAS_TREE_SITTER = False
 
 
 def syntax_highlight_ts(code: str, lang: str = "python", caps: Optional[Caps] = None) -> str:
-    """Tree-sitter based highlighting if available, else regex fallback."""
+    """Tree-sitter based highlighting when available, else regex fallback."""
+    if caps is None:
+        caps = get_caps()
     if not _HAS_TREE_SITTER:
         return syntax_highlight(code, lang, caps)
-    # Tree-sitter integration is complex; fall back to regex for now.
-    return syntax_highlight(code, lang, caps)
+    # Map language to module.
+    mod_name = {
+        "python": "tree_sitter_python",
+        "js": "tree_sitter_javascript",
+        "javascript": "tree_sitter_javascript",
+        "go": "tree_sitter_go",
+        "rust": "tree_sitter_rust",
+    }.get(lang.lower(), None)
+    if mod_name is None:
+        return syntax_highlight(code, lang, caps)
+    try:
+        import importlib
+        mod = importlib.import_module(mod_name)
+        from tree_sitter import Language, Parser
+        language = Language(mod.language())
+    except Exception:
+        return syntax_highlight(code, lang, caps)
+    try:
+        parser = Parser(language)
+        tree = parser.parse(code.encode("utf-8"))
+    except Exception:
+        return syntax_highlight(code, lang, caps)
+    # Keyword sets per language.
+    keywords = set(_SYNTAX_KEYWORDS.get(lang if lang in _SYNTAX_KEYWORDS else "generic", []))
+    # Collect colored spans (byte offsets).
+    spans: List[Tuple[int, int, str]] = []
+    def add_span(start: int, end: int, color: str) -> None:
+        if end > start:
+            spans.append((start, end, color))
+    # Walk tree.
+    cursor = tree.walk()
+    # We'll iterate all nodes via a stack.
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        # Anonymous keyword nodes: type equals text.
+        if node.child_count == 0:
+            text = node.text.decode("utf-8", "replace") if isinstance(node.text, (bytes, bytearray)) else str(node.text)
+            ntype = node.type
+            if ntype == "comment" or ntype.endswith("comment"):
+                add_span(node.start_byte, node.end_byte, "bright_green" if False else "gray")
+            elif "string" in ntype:
+                add_span(node.start_byte, node.end_byte, "bright_green")
+            elif ntype in ("integer", "float", "number"):
+                add_span(node.start_byte, node.end_byte, "bright_yellow")
+            elif ntype in keywords or text in keywords:
+                add_span(node.start_byte, node.end_byte, "bright_blue")
+            elif ntype == "identifier":
+                # Check parent for definition name.
+                pass
+        else:
+            # Function/class definition names.
+            if node.type in ("function_definition", "class_definition", "function_declaration", "class_declaration"):
+                # Find name child.
+                for child in node.children:
+                    if child.type in ("identifier", "name"):
+                        color = "bright_yellow" if node.type.startswith("function") else "bright_cyan"
+                        add_span(child.start_byte, child.end_byte, color)
+                        break
+        for child in reversed(node.children):
+            stack.append(child)
+    if not spans:
+        return syntax_highlight(code, lang, caps)
+    # Render: sort spans, build output with ANSI resets.
+    spans.sort()
+    # Merge overlapping (keep first).
+    merged: List[Tuple[int, int, str]] = []
+    for s, e, c in spans:
+        if merged and s < merged[-1][1]:
+            # skip overlapping
+            continue
+        merged.append((s, e, c))
+    out: List[str] = []
+    pos = 0
+    data = code.encode("utf-8")
+    for s, e, c in merged:
+        if s > pos:
+            out.append(data[pos:s].decode("utf-8", "replace"))
+        out.append(_Ansi.style(data[s:e].decode("utf-8", "replace"), c))
+        pos = e
+    if pos < len(data):
+        out.append(data[pos:].decode("utf-8", "replace"))
+    return "".join(out)
 
 
 def colored_diff(old: str, new: str, caps: Optional[Caps] = None) -> str:
@@ -1222,4 +1386,10 @@ def type_text(text: str, delay: float = 0.008) -> None:
     sys.stdout.write("\n")
     sys.stdout.flush()
 
-__all__ = ['GLYPH_SETS', '_env_val', 'is_dumb_terminal', 'enable_windows_vt', 'terminfo_colors', 'detect_color_depth', 'unicode_ok', 'cell_width', 'disp_width', 'truncate_disp', 'term_size', 'motion_allowed', 'screen_reader_mode', 'Caps', '_CUBE', '_ANSI16', '_nearest_rgb', '_rgb_to_256', 'colorize_rgb', 'gradient_text', 'sgr_for', 'harden_streams', 'sync_output_begin', 'sync_output_end', 'with_synced_frame', 'UI_COLOR', 'UI_ANIMATE', '_CAPS', 'get_caps', 'set_ui', '_env_truthy', '_detect_color', '_detect_animate', '_Ansi', '_c', 'BOX_TL', 'BOX_TR', 'BOX_BL', 'BOX_BR', 'BOX_H', 'BOX_V', 'BOX_ML', 'BOX_MR', 'print_panel', '_strip_ansi', 'markdown_render', '_SYNTAX_KEYWORDS', '_detect_lang', 'syntax_highlight', 'colorize_git_diff', 'fuzzy_filter', 'resolve_at_files', 'command_palette', 'hyperlink', '_detect_image_protocol', 'inline_image_kitty', 'inline_image_iterm2', 'inline_image', 'enable_bracketed_paste', 'disable_bracketed_paste', 'parse_bracketed_paste', 'enable_mouse', 'disable_mouse', 'parse_mouse_event', 'StreamingMarkdown', '_HAS_TREE_SITTER', 'syntax_highlight_ts', 'colored_diff', 'print_banner', 'context_bar', 'health_bar', 'progress_bar', 'Spinner', 'THEME', 'scan_animation', 'approval_prompt', 'LiveTable', 'type_text']
+__all__ = ['GLYPH_SETS', '_env_val', 'is_dumb_terminal', 'enable_windows_vt', 'terminfo_colors', 'detect_color_depth', 'unicode_ok', 'cell_width', 'disp_width', 'truncate_disp', 'term_size', 'motion_allowed', 'screen_reader_mode', 'Caps', '_CUBE', '_ANSI16', '_nearest_rgb', '_rgb_to_256', 'colorize_rgb', 'gradient_text', 'sgr_for', 'harden_streams', 'sync_output_begin', 'sync_output_end', 'with_synced_frame', 'UI_COLOR', 'UI_ANIMATE', '_THEME', 'load_theme', 'theme_color', 'save_default_theme', '_KEYBINDINGS', 'load_keybindings', 'get_keybinding', 'save_default_keybindings', '_CAPS', 'get_caps', 'set_ui', '_env_truthy', '_detect_color', '_detect_animate', '_Ansi', '_c', 'BOX_TL', 'BOX_TR', 'BOX_BL', 'BOX_BR', 'BOX_H', 'BOX_V', 'BOX_ML', 'BOX_MR', 'print_panel', '_strip_ansi', 'markdown_render', '_SYNTAX_KEYWORDS', '_detect_lang', 'syntax_highlight', 'colorize_git_diff', 'fuzzy_filter', 'resolve_at_files', 'command_palette', 'hyperlink', '_detect_image_protocol', 'inline_image_kitty', 'inline_image_iterm2', 'inline_image', 'enable_bracketed_paste', 'disable_bracketed_paste', 'parse_bracketed_paste', 'enable_mouse', 'disable_mouse', 'parse_mouse_event', 'StreamingMarkdown', '_HAS_TREE_SITTER', 'syntax_highlight_ts', 'colored_diff', 'print_banner', 'context_bar', 'health_bar', 'progress_bar', 'Spinner', 'THEME', 'scan_animation', 'approval_prompt', 'LiveTable', 'type_text']
+
+try:
+    load_theme()
+    load_keybindings()
+except Exception:
+    pass

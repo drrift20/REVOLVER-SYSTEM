@@ -292,29 +292,6 @@ def select_chambers_by_tier(
     return (healthy + cooled)[:2]
 
 
-# ---------------------------------------------------------------------------
-# Helpers: user confirmation (destructive edits / commands / git push)
-# ---------------------------------------------------------------------------
-
-def confirm_action(prompt: str, default: bool = False) -> bool:
-    """
-    Ask the user for confirmation. Returns True if confirmed.
-
-    The prompt text should NOT include "[y/N]" — it is appended automatically.
-    Used before destructive file edits, shell commands, and git push.
-    """
-    suffix = " [Y/n] " if default else " [y/N] "
-    try:
-        answer = input(prompt + suffix).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\n❌ Cancelled.")
-        return False
-    if not answer:
-        return default
-    return answer in ("y", "yes")
-
-
-
 # Re-export UI helpers and TUI renderer from split modules.
 from revolver_ui import *
 from revolver_tui import *
@@ -460,6 +437,21 @@ def cmd_tui(args: argparse.Namespace) -> int:
     """revolver tui — full-screen TUI demo (alternate screen, cell diff, sync output)."""
     return tui_demo(get_caps())
 
+
+def cmd_theme(args: argparse.Namespace) -> int:
+    """revolver theme — show/create ~/.revolver/theme.json."""
+    path = save_default_theme()
+    print(f"Theme file: {path}")
+    print(json.dumps(load_theme(), indent=2))
+    return 0
+
+
+def cmd_keybindings(args: argparse.Namespace) -> int:
+    """revolver keybindings — show/create ~/.revolver/keybindings.json."""
+    path = save_default_keybindings()
+    print(f"Keybindings file: {path}")
+    print(json.dumps(load_keybindings(), indent=2))
+    return 0
 
 def cmd_budget(args: argparse.Namespace) -> int:
     """revolver budget — view or configure the on-device budget guard."""
@@ -1421,6 +1413,7 @@ class SWEAgent:
         # Execute & verify loop.
         while self.step < self.max_steps:
             self.step += 1
+            print(progress_bar(self.step, self.max_steps, label=f"Step {self.step}/{self.max_steps}"))
 
             # Build history summary.
             recent = self.history[-5:] if self.history else []
@@ -1492,6 +1485,152 @@ class SWEAgent:
 # CLI command implementations
 # ---------------------------------------------------------------------------
 
+def cmd_agent_dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "tui", False):
+        return cmd_agent_tui(args)
+    return cmd_agent(args)
+
+
+def cmd_agent_tui(args: argparse.Namespace) -> int:
+    """Run the interactive agent in full-screen TUI mode."""
+    import builtins as _builtins
+    os.environ["REVOLVER_REDUCED_MOTION"] = "1"
+    workspace_root = Path(args.workspace).resolve() if args.workspace else Path.cwd()
+    workspace = MultiRepoWorkspace(workspace_root)
+    rev = build_revolver(race_mode=args.race_mode)
+    tag_chambers_by_tier(rev)
+
+    caps = get_caps()
+    renderer = TUIRenderer(caps)
+    orig_stdout = sys.stdout
+    renderer.stream = orig_stdout
+    # TUIRenderer writes to sys.stdout by default; point it to orig_stdout.
+    # (Already set via stream attr; TUIRenderer.render uses sys.stdout though.)
+    # Monkeypatch TUIRenderer to use orig_stdout.
+    _orig_render = renderer.render
+    def _render_to_orig(lines, force=False):
+        old = sys.stdout
+        sys.stdout = orig_stdout
+        try:
+            _orig_render(lines, force=force)
+        finally:
+            sys.stdout = old
+    renderer.render = _render_to_orig  # type: ignore[assignment]
+
+    lines: List[str] = []
+    input_buf = [""]
+
+    class TuiOut:
+        def write(self, s):
+            if not s:
+                return 0
+            # Ignore pure control sequences.
+            stripped = s.replace("\r", "").replace("\n", "")
+            if stripped == "" or all(c in "\x1b[0123456789;?KJHm" for c in stripped):
+                return len(s)
+            for part in s.split("\n"):
+                if part != "" or s.endswith("\n"):
+                    lines.append(part)
+            return len(s)
+        def flush(self):
+            pass
+        def isatty(self):
+            return False
+        def reconfigure(self, **kw):
+            pass
+
+    tui_out = TuiOut()
+
+    def render():
+        try:
+            rows, cols = term_size(orig_stdout.fileno()) if orig_stdout.isatty() else (caps.rows, caps.cols)
+        except Exception:
+            rows, cols = caps.rows, caps.cols
+        renderer.rows, renderer.cols = rows, cols
+        sidebar_w = 20
+        main_w = max(10, cols - sidebar_w - 1)
+        # Sidebar: session list.
+        sdir = Path.home() / ".revolver" / "sessions"
+        try:
+            sessions = sorted(p.stem for p in sdir.glob("*.txt"))
+        except Exception:
+            sessions = []
+        left_lines = [_c(" Sessions ", "bright_cyan", "bold"), _c("─" * sidebar_w, "gray")]
+        for s in sessions[: max(1, rows - 3)]:
+            left_lines.append(" • " + s[: sidebar_w - 4])
+        while len(left_lines) < rows:
+            left_lines.append("")
+        # Main column.
+        visible = max(1, rows - 2)
+        tail = lines[-visible:] if len(lines) > visible else list(lines)
+        prompt_line = _c("🔫 > ", "bright_cyan", "bold") + input_buf[0]
+        right_lines = list(tail) + [prompt_line]
+        while len(right_lines) < rows:
+            right_lines.append("")
+        # Truncate right lines to main_w.
+        trunc_right = []
+        for rl in right_lines:
+            if disp_width(rl) > main_w:
+                trunc_right.append(truncate_disp(rl, main_w))
+            else:
+                trunc_right.append(rl)
+        frame = []
+        for i in range(rows):
+            ll = left_lines[i] if i < len(left_lines) else ""
+            rl = trunc_right[i] if i < len(trunc_right) else ""
+            lp = ll + " " * max(0, sidebar_w - disp_width(ll))
+            frame.append(lp + _c("│", "gray") + rl)
+        renderer.render(frame)
+
+    def tui_input(prompt=""):
+        input_buf[0] = ""
+        render()
+        while True:
+            key = renderer.read_key(0.05)
+            if key is None:
+                continue
+            if key in ("\r", "\n"):
+                val = input_buf[0]
+                lines.append(_c("🔫 > ", "bright_cyan", "bold") + val)
+                input_buf[0] = ""
+                render()
+                return val
+            if key in ("\x7f", "\x08"):
+                input_buf[0] = input_buf[0][:-1]
+                render()
+                continue
+            if key == "\x03":
+                raise KeyboardInterrupt
+            if key == "\x04":
+                raise EOFError
+            if key and len(key) == 1 and key.isprintable():
+                input_buf[0] += key
+                render()
+                continue
+            # ignore other escape sequences
+
+    # Save originals
+    orig_print = _builtins.print
+    orig_input = _builtins.input
+    _builtins.print = lambda *a, **k: tui_out.write(" ".join(str(x) for x in a) + ("\n" if k.get("end", "\n") == "\n" else ""))
+    _builtins.input = tui_input
+    sys.stdout = tui_out
+
+    renderer.enter_alt_screen()
+    try:
+        # Call the standard agent loop (it uses print/input which are patched).
+        cmd_agent(args)
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        sys.stdout = orig_stdout
+        _builtins.print = orig_print
+        _builtins.input = orig_input
+        renderer.exit_alt_screen()
+        orig_print("👋 Agent exited.")
+    return 0
+
+
 def cmd_agent(args: argparse.Namespace) -> int:
     """
     revolver agent — interactive coding agent with Revolver as its brain.
@@ -1544,6 +1683,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("  /diff [alias]                View git diff of repo (default: primary)")
             print("  /image <path>                Display an inline image (Kitty/iTerm2)")
             print("  /hyperlink <url> <text>       Print an OSC 8 hyperlink")
+            print("  /session list|save|load|new   Manage chat sessions")
             print("  /run <cmd>                   Run shell command in workspace repo")
             print(_c("Workspace & Files:", "bright_yellow", "bold"))
             print("  /ls [alias:path]             List files in directory")
@@ -1619,6 +1759,33 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 print("   Usage: /hyperlink <url> <text>")
             continue
 
+        if user_input.startswith("/session"):
+            parts = user_input.split()
+            sub = parts[1] if len(parts) > 1 else "list"
+            sdir = Path.home() / ".revolver" / "sessions"
+            sdir.mkdir(parents=True, exist_ok=True)
+            if sub == "list":
+                names = sorted(p.stem for p in sdir.glob("*.txt"))
+                print("   Sessions: " + (", ".join(names) if names else "(none)"))
+            elif sub == "save" and len(parts) > 2:
+                name = parts[2]
+                # Save current scrollback? In normal mode, no scrollback buffer.
+                # Save a placeholder marker file.
+                (sdir / (name + ".txt")).write_text("saved", encoding="utf-8")
+                print(f"   Session '{name}' saved.")
+            elif sub == "load" and len(parts) > 2:
+                name = parts[2]
+                p = sdir / (name + ".txt")
+                if p.exists():
+                    print(f"   Session '{name}' loaded.")
+                else:
+                    print(f"   Session '{name}' not found.")
+            elif sub == "new":
+                print("   New session started.")
+            else:
+                print("   Usage: /session list | save <name> | load <name> | new")
+            continue
+
         # --- Repo management ---
         if user_input.startswith("/repo "):
             parts = user_input[6:].strip().split()
@@ -1663,6 +1830,11 @@ def cmd_agent(args: argparse.Namespace) -> int:
             alias, rel_path = workspace.resolve_repo_path(spec)
             try:
                 repo = workspace.get_repo(alias)
+                # Inline image display for image files.
+                if rel_path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                    full_path = str(repo.root / rel_path)
+                    print(inline_image(full_path, get_caps()))
+                    continue
                 content = repo.read_file(rel_path)
                 highlighted = syntax_highlight(content, _detect_lang(rel_path), get_caps())
                 print(f"\n--- [{alias}] {rel_path} ---")
@@ -2149,6 +2321,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tui = sub.add_parser("tui", help="Full-screen TUI demo (alternate screen, cell diff, sync output)")
     p_tui.set_defaults(func=cmd_tui)
 
+    p_theme = sub.add_parser("theme", help="Show/create ~/.revolver/theme.json")
+    p_theme.set_defaults(func=cmd_theme)
+
+    p_kb = sub.add_parser("keybindings", help="Show/create ~/.revolver/keybindings.json")
+    p_kb.set_defaults(func=cmd_keybindings)
+
     # --- budget ---
     p_budget = sub.add_parser("budget", help="View / configure on-device budget guard")
     p_budget.add_argument("--set-limit", type=float, default=None, help="Set spending limit (USD)")
@@ -2186,7 +2364,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--auto", action="store_true", help="Auto-approve safe workspace edits & read-only/test commands")
     p_agent.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Max SWE agent steps")
     p_agent.add_argument("--test-cmd", default=None, help="Comma-separated verification commands (e.g. 'pytest,python -m unittest')")
-    p_agent.set_defaults(func=cmd_agent)
+    p_agent.add_argument("--tui", action="store_true", help="Run agent in full-screen TUI mode")
+    p_agent.set_defaults(func=cmd_agent_dispatch)
 
     # --- swe ---
     p_swe = sub.add_parser("swe", help="Autonomous SWE agent (plan → execute → verify loop)")

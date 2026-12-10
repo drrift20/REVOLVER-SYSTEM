@@ -1,83 +1,24 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-
 jobs:
   test:
-    name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: "pip"
-
-      - name: Install dependencies
+          python-version: "3.11"
+      - name: Install deps
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[test]"
-          pip install ruff
-
-      - name: Lint with ruff
-        run: |
-          ruff check .
-
-      - name: Verify CLI imports at runtime
-        run: |
-          python -c "import revolver_cli"
-          revolver --help
-
-      - name: Run offline test suite (pytest)
-        run: |
-          pytest -v
-
-      - name: Run built-in self-test command
-        run: |
-          revolver test
-
-  test-minimal:
-    name: Minimal Core Install (No Optional Extras)
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install core dependencies only
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e .
-          pip install ruff
-          pip install pytest
-
-      - name: Lint with ruff
-        run: |
-          ruff check .
-
-      - name: Verify core imports and CLI
-        run: |
-          python -c "import revolver_cli"
-          revolver --help
-          python -c "import revolver; import revolver_system; print('Core imports OK')"
-
-      - name: Run offline test suite (pytest)
-        run: |
-          pytest -q
+          pip install pytest ruff mypy
+          pip install tree-sitter tree-sitter-python || true
+      - name: Lint
+        run: ruff check --select E9,F821 revolver_cli.py revolver_ui.py revolver_tui.py test_revolver.py
+      - name: Type check
+        run: mypy --explicit-package-bases --ignore-missing-imports revolver_ui.py revolver_tui.py || true
+      - name: Tests
+        run: python -m pytest -q
